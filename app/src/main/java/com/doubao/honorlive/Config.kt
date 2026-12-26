@@ -8,7 +8,8 @@ import java.io.File
  *  0: enabled / 1: hideOriginal / 2: musicPriority / 3: shortcuts / 4: stamp / 5: disableFingerprintAvoidance
  *  6: liveWindowEnabled（锁屏沉浸实况窗：点按胶囊展开沉浸大卡）
  *  7: bracketStyle（0=胶囊左右两侧小括号，1=胶囊左下/右下圆弧角括号）
- *  8: immersiveNaviEnabled（锁屏沉浸导航：复用百度/高德 OPPO 实况导航客户端协议，锁屏全屏地图） */
+ *  8: immersiveNaviEnabled（锁屏沉浸导航：复用百度/高德 OPPO 实况导航客户端协议，锁屏全屏地图）
+ *  9: mediaFlowLightEnabled（媒体胶囊底部音律流光，默认开启） */
 object Config {
     val BASE_DIR = File("/sdcard/Download/HonorLockLive")
     val STAMP_FILE = File(BASE_DIR, "stamp.txt")
@@ -27,6 +28,7 @@ object Config {
         val liveWindowEnabled: Boolean = true,
         val bracketStyle: Int = 0,
         val immersiveNaviEnabled: Boolean = true,
+        val mediaFlowLightEnabled: Boolean = true,
     )
 
     fun format(c: Cfg, stamp: Long): String =
@@ -35,15 +37,29 @@ object Config {
             "$stamp\n${if (c.disableFingerprintAvoidance) 1 else 0}\n" +
             "${if (c.liveWindowEnabled) 1 else 0}\n" +
             "${c.bracketStyle.coerceIn(0, 1)}\n" +
-            "${if (c.immersiveNaviEnabled) 1 else 0}\n"
+            "${if (c.immersiveNaviEnabled) 1 else 0}\n" +
+            "${if (c.mediaFlowLightEnabled) 1 else 0}\n"
 
+    private val stampRegex = Regex("""stamp( \(\d+\))?\.txt""")
+
+    // v1.7.2 功耗优化：tick 每 400ms 调用一次 read()，原实现每轮都 listFiles + readText + 解析。
+    // 缓存有效结果，仅当 stamp 文件名/大小/修改时间变化时才读文件内容，避免主线程反复磁盘 IO 与分配。
+    private data class Cache(val signature: String, val cfg: Cfg)
+    private var cache: Cache? = null
+
+    @Synchronized
     fun read(): Cfg {
         return try {
-            val files = BASE_DIR.listFiles()?.filter {
-                it.isFile && Regex("""stamp( \(\d+\))?\.txt""").matches(it.name)
-            } ?: return Cfg()
+            val files = BASE_DIR.listFiles() ?: return Cfg()
+            val stampFiles = files.filter { it.isFile && stampRegex.matches(it.name) }
+            val signature = buildString(stampFiles.size * 24) {
+                for (f in stampFiles.sortedBy { it.name }) {
+                    append(f.name).append(':').append(f.length()).append(':').append(f.lastModified()).append('|')
+                }
+            }
+            cache?.let { if (it.signature == signature) return it.cfg }
             var best: Cfg? = null; var bestStamp = -1L
-            for (f in files) {
+            for (f in stampFiles) {
                 val lines = f.readText().split('\n').map { it.trim() }
                 if (lines.size < 4) continue
                 val s = lines.getOrNull(4)?.toLongOrNull() ?: 0L
@@ -58,10 +74,13 @@ object Config {
                         liveWindowEnabled = lines.getOrNull(6) != "0",
                         bracketStyle = (lines.getOrNull(7)?.toIntOrNull() ?: 0).coerceIn(0, 1),
                         immersiveNaviEnabled = lines.getOrNull(8) != "0",
+                        mediaFlowLightEnabled = lines.getOrNull(9) != "0",
                     )
                 }
             }
-            best ?: Cfg()
+            val cfg = best ?: Cfg()
+            cache = Cache(signature, cfg)
+            cfg
         } catch (t: Throwable) { Cfg() }
     }
 }

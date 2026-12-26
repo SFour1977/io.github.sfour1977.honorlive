@@ -28,6 +28,8 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.SpannableStringBuilder
@@ -1507,6 +1509,19 @@ internal class LiveWindowPanel(
     private var flashlightLowTv: TextView? = null
     private var flashlightHighTv: TextView? = null
     private var flashlightDragging = false
+    // v1.7.2-test10 手电筒展开卡 SOS 闪光：莫尔斯三短三长三短循环
+    private var flashlightSosBtn: LinearLayout? = null
+    private var flashlightSosLabel: TextView? = null
+    private var flashlightStatusTv: TextView? = null
+    private var flashlightSosActive = false
+    private var flashlightSosStep = 0
+    private var flashlightSosRunnable: Runnable? = null
+    private val flashlightSosHandler = Handler(Looper.getMainLooper())
+    private val flashlightSosPattern = longArrayOf(
+        170L, 170L, 170L, 170L, 170L, 510L,
+        520L, 170L, 520L, 170L, 520L, 510L,
+        170L, 170L, 170L, 170L, 170L, 1200L
+    )
 
     // v1.3.97 热点/网络共享专属展开卡引用（方案 A：信息仪表 + 实时迷你波形）
     private var hotspotTitleTv: TextView? = null
@@ -1619,7 +1634,7 @@ internal class LiveWindowPanel(
             }
         }
         val pad = ldp(ctx, 6f)
-        for (v in listOfNotNull(naviOpenBtn, clockLapBtn, clockActionBtn, clockCloseBtn, recorderActionBtn, recorderStopBtn, flashlightPowerBtn, hotspotOffBtn, hotspotSettingsBtn, dndOffBtn, dndSettingsBtn)) {
+        for (v in listOfNotNull(naviOpenBtn, clockLapBtn, clockActionBtn, clockCloseBtn, recorderActionBtn, recorderStopBtn, flashlightPowerBtn, flashlightSosBtn, hotspotOffBtn, hotspotSettingsBtn, dndOffBtn, dndSettingsBtn)) {
             if (v.visibility != View.VISIBLE || v.width <= 0) continue
             val loc = IntArray(2)
             try { v.getLocationOnScreen(loc) } catch (_: Throwable) { continue }
@@ -1714,6 +1729,7 @@ internal class LiveWindowPanel(
         naviSlot?.let { oldSlot -> try { cb.onNaviMapDetach(oldSlot) } catch (_: Throwable) {} }
         naviSlot = null
         naviOpenBtn = null; naviInstructionTv = null; naviSubTv = null; naviArrow = null
+        try { stopFlashlightSos() } catch (_: Throwable) {}
         content.removeAllViews()
         musicProgress = null; musicElapsed = null; musicTotal = null; musicStateTv = null
         musicPlayBtn = null; musicPlayDrawable = null; musicArtTag = ""
@@ -1731,6 +1747,7 @@ internal class LiveWindowPanel(
         flashlightPowerIcon = null; flashlightPowerLabel = null
         flashlightLowIcon = null; flashlightHighIcon = null; flashlightLowTv = null; flashlightHighTv = null
         flashlightDragging = false
+        flashlightSosBtn = null; flashlightSosLabel = null; flashlightStatusTv = null
         hotspotTitleTv = null; hotspotSubTv = null; hotspotSharedNumTv = null; hotspotSharedUnitTv = null
         hotspotSharedLabelTv = null; hotspotSpeedNumTv = null; hotspotSpeedUnitTv = null; hotspotSpeedLabelTv = null
         hotspotSpark = null; hotspotDurationTv = null; hotspotDevicesTv = null
@@ -1929,6 +1946,29 @@ internal class LiveWindowPanel(
                 if (textDark) Color.argb(60, 0, 0, 0) else Color.argb(88, 255, 255, 255)
             )
         }
+        val sosOn = flashlightSosActive
+        flashlightSosLabel?.apply {
+            text = if (sosOn) "停止 SOS" else "SOS 闪光"
+            setTextColor(if (sosOn) Color.argb(230, 34, 24, 8) else withAlpha(primary, 0.86f))
+        }
+        flashlightSosBtn?.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = ldp(ctx, 15f)
+            if (sosOn) {
+                setColor(Color.rgb(243, 178, 52))
+                setStroke(ldpI(ctx, 1).coerceAtLeast(1), Color.argb(120, 255, 226, 150))
+            } else {
+                setColor(if (textDark) Color.argb(26, 0, 0, 0) else Color.argb(46, 255, 255, 255))
+                setStroke(
+                    ldpI(ctx, 1).coerceAtLeast(1),
+                    if (textDark) Color.argb(60, 0, 0, 0) else Color.argb(88, 255, 255, 255)
+                )
+            }
+        }
+        flashlightStatusTv?.apply {
+            text = if (sosOn) "SOS 闪光中" else "正在照明"
+            setTextColor(primary)
+        }
         flashlightSlider?.setStyleColors(
             fillTop = Color.rgb(248, 244, 238),
             fillBottom = Color.rgb(233, 229, 223),
@@ -1960,6 +2000,50 @@ internal class LiveWindowPanel(
         if (!flashlightDragging) flashlightSlider?.setProgressFraction(pct / 100f)
         syncFlashlightColors()
         return info.on
+    }
+
+    /** v1.7.2-test10：开启/停止手电筒 SOS 闪光（三短三长三短循环） */
+    private fun toggleFlashlightSos() {
+        if (flashlightSosActive) stopFlashlightSos() else startFlashlightSos()
+    }
+
+    private fun startFlashlightSos() {
+        if (flashlightSosActive) return
+        val info = FlashlightSupport.state
+        if (!info.on) {
+            LockIslandHook.diag("flashlight: sos ignored (torch off)")
+            return
+        }
+        flashlightSosActive = true
+        flashlightSosStep = 0
+        FlashlightSupport.setSosMode(true)
+        val r = Runnable { runFlashlightSosStep() }
+        flashlightSosRunnable = r
+        LockIslandHook.diag("flashlight: sos start pct=${info.percent}")
+        runFlashlightSosStep()
+        syncFlashlightColors()
+    }
+
+    /** 停止 SOS 并恢复普通照明；restoreTorch=false 用于关闭手电筒前，不再重新点亮 */
+    fun stopFlashlightSos(restoreTorch: Boolean = true) {
+        val wasActive = flashlightSosActive
+        flashlightSosActive = false
+        flashlightSosRunnable?.let { try { flashlightSosHandler.removeCallbacks(it) } catch (_: Throwable) {} }
+        flashlightSosRunnable = null
+        if (!wasActive) return
+        FlashlightSupport.setSosMode(false, restoreTorch = restoreTorch)
+        LockIslandHook.diag("flashlight: sos stop restore=$restoreTorch")
+        syncFlashlightColors()
+    }
+
+    private fun runFlashlightSosStep() {
+        if (!flashlightSosActive) return
+        val idx = flashlightSosStep.coerceIn(0, flashlightSosPattern.size - 1)
+        val on = idx % 2 == 0
+        FlashlightSupport.setSosFlash(on)
+        flashlightSosStep = (idx + 1) % flashlightSosPattern.size
+        val next = flashlightSosRunnable ?: return
+        flashlightSosHandler.postDelayed(next, flashlightSosPattern[idx])
     }
 
     fun isPointInFlashlightSlider(rawX: Float, rawY: Float): Boolean {
@@ -3030,6 +3114,26 @@ internal class LiveWindowPanel(
             setPadding(ldpI(ctx, 6), 0, 0, 0)
         }
         header.addView(titleTv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        header.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+        // v1.7.2-test10 右上角 SOS 闪光开关（三短三长三短循环，再点停止并恢复原亮度）
+        val sosLabel = liveLabel(ctx, "SOS 闪光", 11.5f, withAlpha(primary, 0.86f), medium = true).apply {
+            includeFontPadding = false
+            maxLines = 1
+        }
+        val sosBtn = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(ldpI(ctx, 11), 0, ldpI(ctx, 11), 0)
+            isClickable = true
+            isFocusable = false
+            isSoundEffectsEnabled = false
+            contentDescription = "SOS 闪光"
+            setOnClickListener { toggleFlashlightSos() }
+        }
+        sosBtn.addView(sosLabel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        flashlightSosBtn = sosBtn
+        flashlightSosLabel = sosLabel
+        header.addView(sosBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, ldpI(ctx, 27)))
         root.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ldpI(ctx, 34)))
 
         // 大号百分比
@@ -3134,6 +3238,7 @@ internal class LiveWindowPanel(
             includeFontPadding = false
             setPadding(ldpI(ctx, 6), 0, 0, 0)
         }
+        flashlightStatusTv = statusTv
         bottomRow.addView(statusTv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         bottomRow.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
 

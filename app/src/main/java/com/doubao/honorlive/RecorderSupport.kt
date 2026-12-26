@@ -302,6 +302,20 @@ internal class RecorderWaveView(
     private val accentStart: Int = 31,
     private val nativeStyle: Boolean = false,
 ) : View(context) {
+    companion object {
+        // v1.7.2 功耗优化：熄屏/AOD 时全局暂停录音声波 24fps 重绘；亮屏后恢复仍处于 running 的可见视图
+        @Volatile private var screenOn = true
+        private val liveViews = java.util.Collections.newSetFromMap(
+            java.util.WeakHashMap<RecorderWaveView, Boolean>()
+        )
+
+        fun setScreenOn(on: Boolean) {
+            if (screenOn == on) return
+            screenOn = on
+            liveViews.toList().forEach { it.syncTicker() }
+        }
+    }
+
     private val density = context.resources.displayMetrics.density
     private val handler = Handler(Looper.getMainLooper())
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -317,11 +331,16 @@ internal class RecorderWaveView(
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (!running || !isAttachedToWindow) return
+            if (!running || !screenOn || !isAttachedToWindow || !isShown) return
             phase += 0.26f
             invalidate()
             handler.postDelayed(this, 42L)
         }
+    }
+
+    private fun syncTicker() {
+        handler.removeCallbacks(ticker)
+        if (running && screenOn && isAttachedToWindow && isShown) handler.post(ticker) else invalidate()
     }
 
     fun setColors(bar: Int, accent: Int) {
@@ -336,19 +355,29 @@ internal class RecorderWaveView(
         if (running == run) return
         running = run
         pausedDim = !run
-        handler.removeCallbacks(ticker)
-        if (run && isAttachedToWindow) handler.post(ticker) else invalidate()
+        syncTicker()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        handler.removeCallbacks(ticker)
-        if (running) handler.post(ticker) else invalidate()
+        liveViews.add(this)
+        syncTicker()
     }
 
     override fun onDetachedFromWindow() {
+        liveViews.remove(this)
         handler.removeCallbacks(ticker)
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        syncTicker()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        syncTicker()
     }
 
     private fun ensureGradient(w: Float) {

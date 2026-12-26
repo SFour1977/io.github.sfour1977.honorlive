@@ -190,6 +190,14 @@ private fun openCoolapk(context: Context) {
     }
 }
 
+private fun openBrowser(context: Context, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    } catch (_: ActivityNotFoundException) {
+    } catch (_: Throwable) {
+    }
+}
+
 private fun Modifier.cardSurface(p: UiPalette, radius: Dp = 22.dp): Modifier {
     val shape = RoundedCornerShape(radius)
     return this.fillMaxWidth()
@@ -218,6 +226,9 @@ private fun SettingsScreen() {
     var immersiveNaviEnabled by remember {
         mutableStateOf(prefs.getBoolean("immersiveNaviEnabled", true))
     }
+    var mediaFlowLightEnabled by remember {
+        mutableStateOf(prefs.getBoolean("mediaFlowLightEnabled", true))
+    }
 
     fun save() {
         prefs.edit()
@@ -228,6 +239,7 @@ private fun SettingsScreen() {
             .putBoolean("liveWindowEnabled", liveWindowEnabled)
             .putBoolean("bracketCorner", bracketCorner)
             .putBoolean("immersiveNaviEnabled", immersiveNaviEnabled)
+            .putBoolean("mediaFlowLightEnabled", mediaFlowLightEnabled)
             .apply()
         writeStamp(
             context,
@@ -240,6 +252,7 @@ private fun SettingsScreen() {
                 liveWindowEnabled = liveWindowEnabled,
                 bracketStyle = if (bracketCorner) 1 else 0,
                 immersiveNaviEnabled = immersiveNaviEnabled,
+                mediaFlowLightEnabled = mediaFlowLightEnabled,
             )
         )
     }
@@ -276,11 +289,16 @@ private fun SettingsScreen() {
                 onDisableFingerprintAvoidance = { disableFingerprintAvoidance = it; save() },
                 immersiveNaviEnabled = immersiveNaviEnabled,
                 onImmersiveNaviEnabled = { immersiveNaviEnabled = it; save() },
+                mediaFlowLightEnabled = mediaFlowLightEnabled,
+                onMediaFlowLightEnabled = { mediaFlowLightEnabled = it; save() },
                 p = p,
             )
 
             SectionLabel("维护", p, trailing = "作用域刷新")
             ScopeRefreshCard(p)
+
+            SectionLabel("更新", p, trailing = "GitHub Release")
+            UpdateCard(p)
 
             SectionLabel("诊断", p, trailing = "排查问题")
             DiagnosticsCard(p)
@@ -577,6 +595,187 @@ private fun ScopeRefreshCard(p: UiPalette) {
 }
 
 @Composable
+private fun UpdateCard(p: UiPalette) {
+    val context = LocalContext.current
+    val accent = Color(ACCENT_BLUE)
+    var checking by remember { mutableStateOf(false) }
+    var outcome by remember { mutableStateOf<UpdateCheckOutcome?>(null) }
+    var downloading by remember { mutableStateOf(false) }
+    var downloadMsg by remember { mutableStateOf<String?>(null) }
+    val pillShape = RoundedCornerShape(50)
+
+    fun startCheck() {
+        if (checking) return
+        checking = true
+        downloadMsg = null
+        Thread {
+            val result = UpdateChecker.checkForUpdate()
+            Handler(Looper.getMainLooper()).post {
+                checking = false
+                outcome = result
+                result.error?.let {
+                    try { Toast.makeText(context, "检查更新失败：$it", Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
+                }
+            }
+        }.apply {
+            name = "HonorLiveUpdateCheck"
+            isDaemon = true
+        }.start()
+    }
+
+    fun startDownload(info: UpdateInfo) {
+        if (downloading) return
+        downloading = true
+        try {
+            val path = UpdateChecker.download(context, info)
+            downloadMsg = "已开始下载，保存到 $path\n下载完成后点击通知栏安装"
+            try { Toast.makeText(context, "已开始下载更新", Toast.LENGTH_SHORT).show() } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            downloadMsg = "下载失败：${t.message ?: t.javaClass.simpleName}"
+            try { Toast.makeText(context, downloadMsg, Toast.LENGTH_LONG).show() } catch (_: Throwable) {}
+        } finally {
+            downloading = false
+        }
+    }
+
+    Column(Modifier.cardSurface(p)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(enabled = !checking) { startCheck() }
+                .padding(horizontal = 14.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(36.dp).clip(RoundedCornerShape(12.dp)).background(p.rowIconBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    painterResource(R.drawable.ic_update),
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                    colorFilter = ColorFilter.tint(p.rowIconTint),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "检查 GitHub 更新",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.textPrimary,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    if (checking) "正在连接 GitHub Releases…" else "检测最新发布版本，支持直接下载 APK",
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    color = p.textSecondary,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (checking) "检查中" else "检查",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = accent,
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(accent.copy(alpha = 0.12f))
+                    .border(1.dp, accent.copy(alpha = 0.22f), pillShape)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            )
+        }
+        outcome?.let { out ->
+            HorizontalDivider(color = p.divider)
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
+                val info = out.info
+                when {
+                    out.error != null -> Text(
+                        "检查失败：${out.error}",
+                        fontSize = 10.5.sp,
+                        lineHeight = 15.sp,
+                        color = p.textSecondary,
+                    )
+                    info != null && out.available -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "发现新版本 v${info.versionName}",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = p.textPrimary,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    "当前 v${BuildConfig.VERSION_NAME} · 最新 ${info.tagName}",
+                                    fontSize = 10.sp,
+                                    color = p.textSecondary,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            if (info.apkUrl != null) {
+                                Text(
+                                    if (downloading) "下载中" else "下载更新",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .clip(pillShape)
+                                        .background(accent)
+                                        .clickable(enabled = !downloading) { startDownload(info) }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            } else {
+                                Text(
+                                    "打开发布页",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = accent,
+                                    modifier = Modifier
+                                        .clip(pillShape)
+                                        .background(accent.copy(alpha = 0.12f))
+                                        .clickable { openBrowser(context, info.pageUrl) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                        if (info.releaseNotes.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                info.releaseNotes.take(600),
+                                fontSize = 10.5.sp,
+                                lineHeight = 15.sp,
+                                color = p.textSecondary,
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    info != null -> {
+                        Text(
+                            "已是最新版本",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.textPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "当前 v${BuildConfig.VERSION_NAME} · GitHub 最新 ${info.tagName}",
+                            fontSize = 10.sp,
+                            color = p.textSecondary,
+                        )
+                    }
+                }
+                downloadMsg?.let { msg ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(msg, fontSize = 10.sp, lineHeight = 15.sp, color = p.textSecondary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DiagnosticsCard(p: UiPalette) {
     val context = LocalContext.current
     val accent = Color(ACCENT_BLUE)
@@ -677,6 +876,8 @@ private fun IslandCard(
     onDisableFingerprintAvoidance: (Boolean) -> Unit,
     immersiveNaviEnabled: Boolean,
     onImmersiveNaviEnabled: (Boolean) -> Unit,
+    mediaFlowLightEnabled: Boolean,
+    onMediaFlowLightEnabled: (Boolean) -> Unit,
     p: UiPalette,
 ) {
     Column(Modifier.cardSurface(p)) {
@@ -704,6 +905,15 @@ private fun IslandCard(
             summary = "音乐 > 实况 > 普通通知",
             checked = musicPriority,
             onCheckedChange = onMusicPriority,
+            p = p,
+        )
+        HorizontalDivider(color = p.divider)
+        IslandRow(
+            iconRes = R.drawable.ic_flow_light,
+            title = "媒体胶囊音律流光",
+            summary = "音乐播放时胶囊底部随音频律动发光",
+            checked = mediaFlowLightEnabled,
+            onCheckedChange = onMediaFlowLightEnabled,
             p = p,
         )
         HorizontalDivider(color = p.divider)

@@ -70,10 +70,14 @@ internal object FlashlightSupport {
     private var retryAttempt = 0
     private var strengthLogged = false
     private var strengthFailLogged = false
+    // v1.7.2-test10 SOS 闪光：短时直接切换硬件 torch，不改状态流，避免卡片因 on=false 被移除
+    @Volatile private var sosBlinking = false
+    @Volatile private var sosIgnoreOffUntil = 0L
 
     private val torchCallback = object : CameraManager.TorchCallback() {
         override fun onTorchModeUnavailable(id: String) {
             if (id != cameraId) return
+            if (sosBlinking) return
             torchOn = false
             pendingLevel = -1
             lastAppliedLevel = -1
@@ -84,6 +88,14 @@ internal object FlashlightSupport {
         override fun onTorchModeChanged(id: String, enabled: Boolean) {
             if (id != cameraId) return
             torchOn = enabled
+            if (sosBlinking) {
+                val expectedOff = !enabled && SystemClock.elapsedRealtime() <= sosIgnoreOffUntil
+                if (expectedOff) return
+                if (enabled) return
+                // 非 SOS 自身节奏导致的外部熄灯：退出 SOS 并正常上报 on=false
+                sosBlinking = false
+                diag("sos cancelled by external torch off")
+            }
             if (!enabled) {
                 pendingLevel = -1
                 lastAppliedLevel = -1
@@ -105,6 +117,7 @@ internal object FlashlightSupport {
 
         override fun onTorchStrengthLevelChanged(id: String, newStrengthLevel: Int) {
             if (id != cameraId) return
+            if (sosBlinking) return
             currentLevel = newStrengthLevel
             if (!torchOn) return
             val now = SystemClock.elapsedRealtime()
@@ -225,9 +238,69 @@ internal object FlashlightSupport {
         scheduleApplyLevel(lv)
     }
 
+    /** v1.7.2-test10：进入/退出 SOS 节奏，退出时按需恢复原亮度普通照明 */
+    fun setSosMode(active: Boolean, restoreTorch: Boolean = true) {
+        if (active) {
+            if (sosBlinking) return
+            sosBlinking = true
+            sosIgnoreOffUntil = 0L
+            pendingLevel = -1
+            lastAppliedLevel = -1
+            diag("sos mode start")
+            return
+        }
+        if (!sosBlinking) return
+        sosBlinking = false
+        sosIgnoreOffUntil = 0L
+        pendingLevel = -1
+        applyPosted = false
+        diag("sos mode stop restore=$restoreTorch stateOn=${state.on}")
+        if (!restoreTorch || !state.on) return
+        val cm = manager ?: return
+        val id = cameraId ?: return
+        val pct = state.percent.coerceIn(1, 100)
+        val lv = if (maxLevel > 1) percentToLevel(pct).coerceIn(1, maxLevel) else 1
+        currentLevel = lv
+        lastPercent = pct
+        try {
+            if (maxLevel > 1) cm.turnOnTorchWithStrengthLevel(id, lv) else cm.setTorchMode(id, true)
+            torchOn = true
+            lastAppliedLevel = lv
+            lastAppliedAt = SystemClock.elapsedRealtime()
+            diag("sos restored torch level=$lv/$maxLevel pct=$pct")
+        } catch (t: Throwable) {
+            diag("sos restore failed ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    /** SOS 单步亮/灭：直接控制硬件，不触发状态流，因此卡片保持显示 */
+    fun setSosFlash(enable: Boolean) {
+        if (!sosBlinking) return
+        val cm = manager ?: return
+        val id = cameraId ?: return
+        try {
+            if (!enable) sosIgnoreOffUntil = SystemClock.elapsedRealtime() + 160L
+            if (enable) {
+                val pct = state.percent.coerceIn(1, 100)
+                if (maxLevel > 1) {
+                    val lv = percentToLevel(pct).coerceIn(1, maxLevel)
+                    cm.turnOnTorchWithStrengthLevel(id, lv)
+                } else {
+                    cm.setTorchMode(id, true)
+                }
+            } else {
+                cm.setTorchMode(id, false)
+            }
+        } catch (t: Throwable) {
+            diag("sos flash failed on=$enable ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
     fun turnOff() {
         val cm = manager
         val id = cameraId
+        sosBlinking = false
+        sosIgnoreOffUntil = 0L
         pendingLevel = -1
         applyPosted = false
         torchOn = false
@@ -243,6 +316,7 @@ internal object FlashlightSupport {
     }
 
     private fun scheduleApplyLevel(level: Int) {
+        if (sosBlinking) return
         pendingLevel = level
         if (applyPosted) return
         applyPosted = true

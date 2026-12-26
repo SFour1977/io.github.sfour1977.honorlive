@@ -347,30 +347,151 @@ internal class ImmersiveNaviHost(
 
     @Volatile private var surfaceCornerRadiusPx: Float = 24f * density
     @Volatile private var mapSurfaceHidden = false
+    // v1.7.2-test24：形变跟手时按进度平滑控制地图图层透明度（0=透明，1=完全显示）
+    @Volatile private var mapSurfaceAlpha = 1f
+    @Volatile private var mapMorphCornerPx = -1f
+    @Volatile private var mapSurfaceApplied = true
+    @Volatile private var mapMorphWarned = false
 
     /**
-     * v1.6.13 形变期间隐藏地图子表面（SurfacePackage 的 SurfaceControl）本身而不是盖一块不透明纯色遮罩：
+     * 形变/停靠期间隐藏地图子表面（SurfacePackage 的 SurfaceControl）本身而不是盖一块不透明纯色遮罩：
      * 子表面常驻不销毁，仅把 alpha 设 0，卡片收缩时露出的是原生玻璃底，与其它卡片收缩一致，不再泛白高亮。
-     * 返回 true 表示已成功控制（无 SurfacePackage 时返回 false，由调用方回退旧遮罩）。
+     * 返回 true 表示已成功控制至少一个图层（无 SurfacePackage/SurfaceView 时返回 false，由调用方回退旧遮罩）。
      */
     fun setMapHidden(hidden: Boolean): Boolean {
         mapSurfaceHidden = hidden
+        mapSurfaceAlpha = if (hidden) 0f else 1f
         return applyMapSurfaceAlpha()
     }
 
-    private fun applyMapSurfaceAlpha(): Boolean {
-        val sp = surfacePackage ?: return false
-        return try {
-            val sc = XposedHelpers.callMethod(sp, "getSurfaceControl") ?: return false
+    /** v1.7.2-test24：地图卡片跟手收缩/展开期间用连续 alpha 淡出淡入，不再出现地图色胶囊闪切 */
+    fun setMapAlpha(alpha: Float): Boolean {
+        val a = alpha.coerceIn(0f, 1f)
+        if (!mapSurfaceHidden && kotlin.math.abs(a - mapSurfaceAlpha) < 0.002f) return true
+        mapSurfaceHidden = a <= 0.001f
+        mapSurfaceAlpha = a
+        return applyMapSurfaceAlpha()
+    }
+
+    /**
+     * v1.7.2-test27 形变期间同步地图图层透明度 + 屏幕空间圆角：
+     * SurfaceView 宿主层与 SurfacePackage 子层都按当前卡片形变半径实时收圆角，
+     * 避免卡片缩小时地图仍是方形/小圆角，从磨砂玻璃圆角外露出绿色角块。
+     */
+    fun setMapMorph(alpha: Float, cornerRadiusPx: Float): Boolean {
+        val a = alpha.coerceIn(0f, 1f)
+        val r = cornerRadiusPx.coerceAtLeast(0f)
+        val sameAlpha = kotlin.math.abs(a - (if (mapSurfaceHidden) 0f else mapSurfaceAlpha)) < 0.002f
+        val sameCorner = kotlin.math.abs(r - mapMorphCornerPx) < 0.5f
+        if (sameAlpha && sameCorner && mapSurfaceHidden == (a <= 0.001f)) return mapSurfaceApplied
+        mapSurfaceHidden = a <= 0.001f
+        mapSurfaceAlpha = a
+        mapMorphCornerPx = r
+        var applied = false
+        try {
             val txCls = Class.forName("android.view.SurfaceControl\$Transaction")
             val tx = txCls.getDeclaredConstructor().newInstance()
-            XposedHelpers.callMethod(tx, "setAlpha", sc, if (mapSurfaceHidden) 0f else 1f)
-            XposedHelpers.callMethod(tx, "apply")
-            true
+            val sp = surfacePackage
+            if (sp != null) {
+                try {
+                    val sc = XposedHelpers.callMethod(sp, "getSurfaceControl")
+                    if (sc != null) {
+                        XposedHelpers.callMethod(tx, "setAlpha", sc, a)
+                        XposedHelpers.callMethod(tx, "setCornerRadius", sc, r)
+                        applied = true
+                    }
+                } catch (_: Throwable) {}
+            }
+            val sv = surfaceView
+            if (sv != null && sv.isAttachedToWindow) {
+                try {
+                    val sc = sv.surfaceControl
+                    if (sc != null) {
+                        XposedHelpers.callMethod(tx, "setAlpha", sc, a)
+                        XposedHelpers.callMethod(tx, "setCornerRadius", sc, r)
+                        applied = true
+                    }
+                } catch (_: Throwable) {}
+            }
+            if (applied) XposedHelpers.callMethod(tx, "apply")
         } catch (t: Throwable) {
-            diag("setMapHidden failed: ${t.javaClass.simpleName}: ${t.message}")
-            false
+            if (!mapMorphWarned) {
+                mapMorphWarned = true
+                diag("setMapMorph failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
         }
+        mapSurfaceApplied = applied
+        return applied
+    }
+
+    /** 形变结束后恢复地图图层常态圆角（与卡片内地图默认半径一致） */
+    fun resetMapMorphCorner(): Boolean {
+        val r = surfaceCornerRadiusPx
+        mapMorphCornerPx = r
+        var applied = false
+        try {
+            val txCls = Class.forName("android.view.SurfaceControl\$Transaction")
+            val tx = txCls.getDeclaredConstructor().newInstance()
+            val sp = surfacePackage
+            if (sp != null) {
+                try {
+                    val sc = XposedHelpers.callMethod(sp, "getSurfaceControl")
+                    if (sc != null) {
+                        XposedHelpers.callMethod(tx, "setCornerRadius", sc, r)
+                        applied = true
+                    }
+                } catch (_: Throwable) {}
+            }
+            val sv = surfaceView
+            if (sv != null && sv.isAttachedToWindow) {
+                try {
+                    val sc = sv.surfaceControl
+                    if (sc != null) {
+                        XposedHelpers.callMethod(tx, "setCornerRadius", sc, r)
+                        applied = true
+                    }
+                } catch (_: Throwable) {}
+            }
+            if (applied) XposedHelpers.callMethod(tx, "apply")
+        } catch (_: Throwable) {}
+        return applied
+    }
+
+    private fun applyMapSurfaceAlpha(): Boolean {
+        val alpha = if (mapSurfaceHidden) 0f else mapSurfaceAlpha.coerceIn(0f, 1f)
+        var applied = false
+        try {
+            val txCls = Class.forName("android.view.SurfaceControl\$Transaction")
+            val tx = txCls.getDeclaredConstructor().newInstance()
+            // 1) SurfacePackage 自身图层
+            val sp = surfacePackage
+            if (sp != null) {
+                try {
+                    val sc = XposedHelpers.callMethod(sp, "getSurfaceControl")
+                    if (sc != null) {
+                        XposedHelpers.callMethod(tx, "setAlpha", sc, alpha)
+                        applied = true
+                    }
+                } catch (_: Throwable) {}
+            }
+            // 2) SurfaceView 宿主图层：SurfacePackage 内部 buffer 层不跟随容器 alpha 时，
+            //    从宿主表面图层兜底，确保形变到胶囊尺寸时不再露出整块地图
+            val sv = surfaceView
+            if (sv != null && sv.isAttachedToWindow) {
+                try {
+                    val sc = sv.surfaceControl
+                    if (sc != null) {
+                        XposedHelpers.callMethod(tx, "setAlpha", sc, alpha)
+                        applied = true
+                    }
+                } catch (_: Throwable) {}
+            }
+            if (applied) XposedHelpers.callMethod(tx, "apply")
+        } catch (t: Throwable) {
+            diag("setMapAlpha failed: ${t.javaClass.simpleName}: ${t.message}")
+        }
+        if (!applied) diag("setMapAlpha skipped: no live surface (alpha=$alpha)")
+        return applied
     }
 
     private fun applySurfaceCorner(sv: SurfaceView) {
@@ -750,8 +871,8 @@ internal class ImmersiveNaviHost(
             try { old.release() } catch (_: Throwable) {}
         }
         mapRendered = boundPkg != PKG_BAIDU
-        // 若形变仍在进行（先于首帧到达），把刚贴上的地图子表面保持隐藏，避免整块地图露出来
-        if (mapSurfaceHidden) applyMapSurfaceAlpha()
+        // 若形变仍在进行（先于首帧到达），把刚贴上的地图子表面保持隐藏/半透明，避免整块地图露出来
+        if (mapSurfaceHidden || mapSurfaceAlpha < 0.999f) applyMapSurfaceAlpha()
         diag("SurfacePackage attached pkg=$boundPkg card=$hostCardId size=${sv.width}x${sv.height} reason=$reason")
     }
 

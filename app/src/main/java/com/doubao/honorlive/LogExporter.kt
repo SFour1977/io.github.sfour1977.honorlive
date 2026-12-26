@@ -65,7 +65,7 @@ internal object LogExporter {
             return LogExportResult(false, "发送日志请求失败：${t.message ?: t.javaClass.simpleName}")
         }
 
-        var text = LogExportBus.await(requestAt, 2200L)
+        var text = LogExportBus.await(requestAt, 5500L)
         if (text.isNullOrBlank()) {
             // 兜底：模块尚未挂接 SystemUI 时尝试直接读取日志文件（受存储策略限制时可能不可读）
             text = readFallbackSnapshot()

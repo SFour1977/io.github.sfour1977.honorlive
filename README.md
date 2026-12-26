@@ -2,10 +2,10 @@
 
 面向荣耀 MagicOS 的 LSPosed 模块：在系统原生锁屏岛胶囊的基础上，提供完整的锁屏实况胶囊与可展开卡片体验，并把高德 / 百度地图的实时导航画面直接嵌入锁屏。
 
-- 当前版本：`v1.7.1-rust`
+- 当前版本：`v1.7.2-rust`（VersionCode 180）
 - 包名：`io.github.sfour1977.honorlive`（源码命名空间保持 `com.doubao.honorlive`）
 - 系统要求：MagicOS 11（Android 17 基线），minSdk 34 / targetSdk 35 / compileSdk 36
-- 作用域：`com.android.systemui`（必选）、`com.hihonor.wallpapereditor`、`com.hihonor.deskclock`、`com.autonavi.minimap`、`com.baidu.BaiduMap`
+- 作用域：`com.android.systemui`、`com.hihonor.soundrecorder`、`com.hihonor.deskclock`、`com.hihonor.wallpapereditor`、`com.baidu.BaiduMap`、`com.autonavi.minimap`（安装后默认推荐全部勾选）
 
 ## 效果预览
 
@@ -19,12 +19,15 @@
 ### 锁屏胶囊
 
 - 通知聚合：锁屏通知收纳到底部液态玻璃胶囊，左右滑动切换，上拉展开原生通知栈。
-- 音乐卡片：黑胶封面旋转、播放进度与上一首 / 播放暂停 / 下一首控制；荣耀音乐锁屏模式下仍保留手电筒等实况胶囊。
-- 手电筒：系统同款图标，支持亮度同步；锁屏底部胶囊可直接开关。
+- 音乐卡片：黑胶封面旋转、播放进度与上一首 / 播放暂停 / 下一首控制；支持媒体胶囊底部音律流光（取歌曲封面主色，设置页可独立开关）；荣耀音乐锁屏模式下仍保留手电筒等实况胶囊。
+- 原生媒体页记忆：在系统媒体播放页切到歌词封面页后，退出再点按胶囊或切换其它胶囊卡片时会保持上次页面，不再跳回专辑封面页。
+- 手电筒：系统同款图标，支持亮度同步与 SOS 闪光；锁屏底部胶囊可直接开关。
 - 录音计时：录音进行中显示实时声波与暂停状态。
 - 个人热点、免打扰 / 情景模式：状态实时同步，展开可查看详情。
+- 秒表 / 倒计时 / 时钟：锁屏独立胶囊与展开卡片，支持暂停、复位与分段计时。
 - 防误触与密码键盘避让：展开卡片不遮挡快捷按钮与密码键盘；收起时保持与原生一致的收缩动画。
-- 低功耗：熄屏 / AOD 时自动降低刷新频率并暂停封面旋转等动画。
+- 低功耗：熄屏 / AOD 自动停止主循环与时钟轮询、暂停音律流光采集、封面旋转与录音声波重绘；解锁态自动降低刷新频率；配置读取走变化签名缓存，避免 tick 反复磁盘 IO。
+- 应用内更新：设置页可检查 GitHub Release 新版本并直接下载 APK。
 
 ### 锁屏卡片
 
@@ -64,13 +67,15 @@ HonorLockLiveWindow/
 │   ├── LockIslandHook.kt       # SystemUI Hook、胶囊与卡片状态机（核心）
 │   ├── LiveWindow.kt           # 实况数据、卡片内容与导航地图视图
 │   ├── ImmersiveNaviHost.kt    # 高德 / 百度内嵌导航宿主
-│   ├── FlashlightSupport.kt    # 手电筒状态与亮度
-│   ├── RecorderSupport.kt      # 录音计时状态
+│   ├── MediaFlowLight.kt       # 媒体胶囊音律流光与 Visualizer 音频驱动
+│   ├── UpdateChecker.kt        # GitHub Release 更新检查与 APK 下载
+│   ├── FlashlightSupport.kt    # 手电筒状态、亮度与 SOS 桥接
+│   ├── RecorderSupport.kt      # 录音计时与实时声波状态
 │   ├── HotspotSupport.kt       # 热点状态
 │   ├── DndSupport.kt           # 免打扰 / 情景模式
 │   ├── LiveFeedReceiver.kt     # 外部实况 PUSH / STOP 广播
 │   ├── RustCore.kt             # Rust JNI 包装与兜底
-│   ├── Config.kt               # stamp.txt 配置通道
+│   ├── Config.kt               # stamp.txt 配置通道（变化签名缓存）
 │   ├── MainActivity.kt         # Compose + MIUIX 设置页
 │   └── UnlockLaunchActivity.kt # 解锁跳转透明页
 ├── app/src/main/jniLibs/arm64-v8a/libhonorlive_core.so
@@ -107,7 +112,7 @@ bash scripts/build-rust.sh
 ## 安装与使用
 
 1. 安装 APK。
-2. 在 LSPosed 中启用模块，作用域勾选「系统界面（`com.android.systemui`）」，使用导航功能时同时勾选「高德地图」和「百度地图」；建议勾选「主题编辑」。
+2. 在 LSPosed 中启用模块，作用域建议全部勾选「系统界面（`com.android.systemui`）」、「录音机（`com.hihonor.soundrecorder`）」、「时钟（`com.hihonor.deskclock`）」、「主题编辑（`com.hihonor.wallpapereditor`）」、「高德地图（`com.autonavi.minimap`）」和「百度地图（`com.baidu.BaiduMap`）」。
 3. 重启 SystemUI 或软重启 framework（临时 root 环境建议执行 `su -c "kill -9 $(pidof system_server)"`，不要硬重启设备）。
 4. 打开模块设置页，按需开启「启用锁屏岛」「锁屏沉浸导航」等开关，并确认授予所需权限。
 5. 导航时锁屏底部出现胶囊，点按展开内嵌地图卡片，点击打开按钮跳转解锁并进入对应地图 App。
@@ -148,6 +153,16 @@ adb shell am broadcast -a com.doubao.honorlive.action.STOP
 - 项目仅供学习与个人研究使用，请在了解风险后自行决定是否安装。
 
 ## 更新记录
+
+### v1.7.2-rust
+
+- 新增媒体胶囊底部音律流光：跟随歌曲封面主色自适应着色，设置页可独立开关。
+- 新增设置页 GitHub Release 更新检查与 APK 下载。
+- 原生媒体页支持歌词封面页状态记忆：退出重进或切换其它胶囊卡片时保持上次页面。
+- 新增录音机、时钟（秒表 / 倒计时 / 时钟）与手电筒 SOS 实况胶囊，6 个 LSPosed 作用域默认推荐全部勾选。
+- 修复地图卡片展开 / 收起与切入原生媒体页时胶囊错位、透明闪洞和地图消失问题，并完成多轮过渡动效优化。
+- 功耗优化：熄屏 / AOD 停止 tick 与时钟轮询、暂停音律流光 Visualizer 采集、录音声波重绘；解锁态自动降频；配置读取加入变化签名缓存。
+- 代码梳理与稳定性清理，更新 Rust 核心集成与发布流程说明。
 
 ### v1.7.1-rust
 

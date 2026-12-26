@@ -96,10 +96,13 @@ jobs:
             包名：`io.github.sfour1977.honorlive`
             VersionCode：${{ env.VERSION_CODE }}
 
-            - 锁屏胶囊与可展开卡片（音乐 / 导航 / 录音 / 手电筒 / 热点 / 免打扰 / 通知聚合）
+            - 锁屏胶囊与可展开卡片（音乐 / 导航 / 录音 / 手电筒 / 热点 / 免打扰 / 秒表时钟 / 通知聚合）
+            - 媒体胶囊封面主色音律流光（设置页可开关）与原生媒体页页面记忆
             - 高德 / 百度锁屏内嵌导航
+            - 设置页 GitHub Release 更新检查与 APK 下载
             - Rust 核心：导航解析、导航文本识别、外部实况读取
+            - 功耗优化：熄屏/AOD 停止轮询与音频可视化，解锁态自动降频
 
-            作用域：com.android.systemui、com.hihonor.wallpapereditor、com.hihonor.deskclock、com.autonavi.minimap、com.baidu.BaiduMap
+            作用域（建议全部勾选）：com.android.systemui、com.hihonor.soundrecorder、com.hihonor.deskclock、com.hihonor.wallpapereditor、com.autonavi.minimap、com.baidu.BaiduMap
           files: dist/*.apk
           draft: false

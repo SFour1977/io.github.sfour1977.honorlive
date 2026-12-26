@@ -567,6 +567,29 @@ class LockIslandHook : IXposedHookLoadPackage {
             diag("probe: MagazineDetailView hook skipped: ${t.message}")
         }
 
+        // 2.3 明确屏蔽原生「长按锁屏空白处 -> 自定义锁屏」入口
+        // 链路：HwKeyguardDragHelper$DoubleTapListener.onLongPress -> AppHandler.sendMessage(50)
+        // -> HwKeyguardBottomArea 显示「自定义锁屏」按钮。模块启用时直接截断长按回调。
+        try {
+            val gestureCls = XposedHelpers.findClass(
+                "com.android.systemui.statusbar.phone.HwKeyguardDragHelper\$DoubleTapListener",
+                lpparam.classLoader
+            )
+            XposedHelpers.findAndHookMethod(
+                gestureCls, "onLongPress", MotionEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(p: MethodHookParam) {
+                        if (!Island.globalCfg.enabled) return
+                        p.result = null
+                        diag("probe: native long-press lockscreen customize blocked")
+                    }
+                }
+            )
+            diag("probe: native long-press lockscreen customize disabled")
+        } catch (t: Throwable) {
+            diag("probe: lockscreen customize block hook failed: ${t.message}")
+        }
+
         // 3. 锁屏通知区：时钟避让 + 屏下指纹避让双点拦截
         try {
             val areaCls = XposedHelpers.findClass(AREA_COUNTER_CLASS, lpparam.classLoader)
@@ -844,7 +867,8 @@ class LockIslandHook : IXposedHookLoadPackage {
                     val modeName = p.args.firstOrNull()?.toString() ?: return
                     Island.mkEnterBlockedCall.remove()
                     // v1.3.18 展开大卡常驻时点播放键，系统会自动进入音乐锁屏导致背景页/时钟来回切换闪烁；这里直接拦截进入
-                    if (modeName != "NORMAL" && Island.shouldBlockMusicKeyguardEnter()) {
+                    // 已在音乐锁屏内切专辑封面↔歌词页时不拦截，否则会打断原生歌词页切换
+                    if (modeName != "NORMAL" && !Island.isInMusicKeyguardMode() && Island.shouldBlockMusicKeyguardEnter()) {
                         p.result = null
                         Island.mkEnterBlockedCall.set(true)
                         LockIslandHook.diag("mk: blocked enter $modeName while live card sticky")
@@ -1335,6 +1359,8 @@ private class LiquidGlassCapsuleView(
     private var glassMode = 0
     private var glassSig = ""
 
+    // v1.7.2-test13：音乐胶囊底部自适应细流光层（自绘亮色光，无深色底层；位于玻璃之上、文字/按钮之下）
+    private val flowHost: MusicFlowLightLayer = MusicFlowLightLayer(context)
     init {
         setWillNotDraw(false)
         outlineProvider = object : ViewOutlineProvider() {
@@ -1343,6 +1369,30 @@ private class LiquidGlassCapsuleView(
             }
         }
         clipToOutline = true
+        // v1.7.2-test18：flowHost 向下多延伸 8dp，把原生着色器紧贴视图底边的 exp 白色高光线藏到胶囊裁剪区外
+        addView(flowHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT).apply {
+            bottomMargin = -(8f * density).toInt()
+        })
+        flowHost.setSystemColors(backplaneColor, Island.nativeIconColor, darkForeground)
+        flowHost.setAccentColor(auraColor)
+    }
+
+    /** v1.7.2-test13：仅前景音乐胶囊启用的自绘自适应流光（受设置页开关控制） */
+    private var flowScreenActive = true
+    fun setMusicFlowLight(active: Boolean, playing: Boolean, appUid: Int = -1) {
+        val enabled = active && flowScreenActive && isFrontRole && Island.globalCfg.mediaFlowLightEnabled
+        flowHost.setActive(enabled, enabled && playing, appUid)
+    }
+
+    /** v1.7.2 功耗优化：熄屏/AOD 时暂停流光特效与 Visualizer，避免不可见期间持续采集/渲染 */
+    fun setScreenActive(active: Boolean) {
+        flowScreenActive = active
+        flowHost.setScreenActive(active)
+    }
+
+    private fun syncFlowTargetShown() {
+        val shown = isAttachedToWindow && isShown && windowVisibility == View.VISIBLE
+        flowHost.setTargetShown(shown)
     }
 
     fun setAccentColor(color: Int) {
@@ -1350,6 +1400,7 @@ private class LiquidGlassCapsuleView(
             auraColor = color
             if (auraBoost > 0.01f) invalidate()
         }
+        flowHost.setAccentColor(color)
     }
 
     fun setThemeColors(backplane: Int, isDarkFg: Boolean) {
@@ -1359,19 +1410,27 @@ private class LiquidGlassCapsuleView(
             if (lastW > 0 && lastH > 0) rebuildFallbackShaders(lastW, lastH)
             invalidate()
         }
+        flowHost.setSystemColors(backplane, Island.nativeIconColor, isDarkFg)
     }
 
     /** 实验模式：双胶囊均挂载同款原生真液态玻璃，支持物理角色互换零瞬移；按锁屏态动态切 window/in-window 采样 */
     fun refreshNativeBlur(force: Boolean = false) {
+        if (glassSuspended) return
         if (skipBlurOnResize && !force) return
         if (width > 0 && height > 0) {
             val wb = Island.shouldUseWindowBackdrop(context)
-            val sig = "${width}x$height:wb=$wb"
-            if (!force && ((nativeBlurMode != 0 && sig == nativeBlurSig) ||
-                    (nativeBlurMode == 0 && glassMode != 0 && sig == glassSig))) return
+            val sizeKey = "${width}x$height"
+            val sig = "$sizeKey:wb=$wb"
+            if (!force) {
+                // v1.7.2-test28 系统同步玻璃(mode=3)由 KeyguardEngine ViewRenderService 自己跟随普通锁屏/媒体锁屏切换背板，
+                // 不再因为 shouldUseWindowBackdrop 在进入媒体页时 true->false 而调用 updateAppearance 重建玻璃层（那会闪一帧透明洞）
+                if (nativeBlurMode == 3 && nativeBlurSig.substringBefore(":wb=") == sizeKey) return
+                if ((nativeBlurMode != 0 && sig == nativeBlurSig) ||
+                    (nativeBlurMode == 0 && glassMode != 0 && sig == glassSig)) return
+            }
             nativeBlurMode = Island.applyNativeGlassBlur(context, this, height / 2)
             if (nativeBlurMode != 0) {
-                nativeBlurSig = sig
+                nativeBlurSig = if (nativeBlurMode == 3) "$sizeKey:wb=sys" else sig
             } else {
                 if (force) glassSig = ""
                 applySystemGlass()
@@ -1441,7 +1500,7 @@ private class LiquidGlassCapsuleView(
         // 双卡均挂同款真液态玻璃，底色统一压薄避免重复压暗发灰
         val glassOn = nativeBlurMode != 0 || glassMode != 0
         val a = when {
-            nativeBlurMode == 2 -> rawA.coerceAtMost(26)
+            nativeBlurMode == 2 || nativeBlurMode == 3 -> rawA.coerceAtMost(26)
             glassOn -> rawA.coerceAtMost(48)
             else -> rawA
         }
@@ -1458,11 +1517,79 @@ private class LiquidGlassCapsuleView(
 
     /** v1.3.24 括号内形变期间宽度逐帧变化：跳过逐帧重挂原生材质，结束时 force 刷新一次 */
     var skipBlurOnResize = false
+    /** v1.7.2-test6 展开消失缩放/淡出期间暂停 HnMaterial 原生液态玻璃，避免父容器变换时残影拖尾 */
+    private var glassSuspended = false
+
+    fun suspendNativeEffectForShrink() {
+        if (glassSuspended) return
+        glassSuspended = true
+        skipBlurOnResize = false
+        flowHost.setSuspended(true)
+        try {
+            Island.unregisterCapsuleSystemGlass(this)
+            val cl = LockIslandHook.systemUiClassLoader
+            if (cl != null) {
+                val viewBlurCls = XposedHelpers.findClass(LockIslandHook.VIEW_BLUR_CLASS, cl)
+                XposedHelpers.callStaticMethod(viewBlurCls, "removeBlur", this)
+                // v1.7.2-test7 HnMaterial 原生玻璃不随 View.alpha 消失，ViewBlur.removeBlur 不会解绑它；
+                // 必须调用 HnMaterialManager.setHnMaterial(view, null, null) 才能真正停绘玻璃层
+                val mPkg = "com.hihonor.android.graphics.material."
+                val mgrCls = XposedHelpers.findClass(mPkg + "HnMaterialManager", cl)
+                val matCls = XposedHelpers.findClass(mPkg + "HnMaterial", cl)
+                val optCls = XposedHelpers.findClass(mPkg + "HnMaterialOpt", cl)
+                mgrCls.getMethod("setHnMaterial", View::class.java, matCls, optCls).invoke(null, this, null, null)
+                LockIslandHook.diag("glass: HnMaterial cleared for fade ${width}x$height")
+            }
+        } catch (t: Throwable) {
+            LockIslandHook.diag("glass: clear HnMaterial failed: ${t.message}")
+        }
+        nativeBlurSig = ""
+        glassSig = ""
+        nativeBlurMode = 0
+        glassMode = 0
+        bodyPaint.color = Color.argb(
+            40,
+            Color.red(backplaneColor),
+            Color.green(backplaneColor),
+            Color.blue(backplaneColor),
+        )
+        invalidate()
+    }
+
+    fun resumeNativeEffectAfterShrink() {
+        if (!glassSuspended) return
+        glassSuspended = false
+        flowHost.setSuspended(false)
+        nativeBlurSig = ""
+        glassSig = ""
+        nativeBlurMode = 0
+        glassMode = 0
+        rebuildFallbackShaders(width, height)
+        refreshNativeBlur(force = true)
+        invalidate()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        flowHost.onTargetLayoutChanged()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        syncFlowTargetShown()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        syncFlowTargetShown()
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         lastW = w
         lastH = h
+        flowHost.onTargetLayoutChanged()
+        if (glassSuspended) return
         if (skipBlurOnResize) {
             if (w > 0 && h > 0) {
                 rebuildFallbackShaders(w, h)
@@ -1484,7 +1611,9 @@ private class LiquidGlassCapsuleView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        syncFlowTargetShown()
         post {
+            if (glassSuspended) return@post
             if (width > 0 && height > 0) {
                 val wb = Island.shouldUseWindowBackdrop(context)
                 val sig = "${width}x$height:wb=$wb"
@@ -1501,8 +1630,12 @@ private class LiquidGlassCapsuleView(
 
     override fun onDetachedFromWindow() {
         // 材质绑在窗口图层上，脱离后重挂要重新下发
+        flowHost.setTargetShown(false)
+        Island.unregisterCapsuleSystemGlass(this)
         nativeBlurSig = ""
         glassSig = ""
+        nativeBlurMode = 0
+        glassMode = 0
         // v1.6.17 视图移除时取消按压缩放动画，避免残留 animator 持有已 detach 的视图与回调
         try { glowAnim?.cancel() } catch (_: Throwable) {}
         try { auraAnim?.cancel() } catch (_: Throwable) {}
@@ -1514,6 +1647,7 @@ private class LiquidGlassCapsuleView(
     }
 
     private fun applySystemGlass() {
+        if (glassSuspended) return
         if (width <= 0 || height <= 0 || !isAttachedToWindow) return
         val wb = Island.shouldUseWindowBackdrop(context)
         val sig = "${width}x$height:wb=$wb"
@@ -1617,16 +1751,20 @@ private class LiquidGlassCapsuleView(
         if (w <= 0 || h <= 0) return
         if (w != lastW || h != lastH) {
             lastW = w; lastH = h
-            if (!skipBlurOnResize) {
-                val wb = Island.shouldUseWindowBackdrop(context)
-                val sig = "${w}x$h:wb=$wb"
-                if (sig != nativeBlurSig || nativeBlurMode == 0) {
-                    nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
-                    if (nativeBlurMode != 0) nativeBlurSig = sig
+            if (glassSuspended) {
+                // 消失动画期间保持纯 fallback 绘制，不重新挂原生材质
+            } else {
+                if (!skipBlurOnResize) {
+                    val wb = Island.shouldUseWindowBackdrop(context)
+                    val sig = "${w}x$h:wb=$wb"
+                    if (sig != nativeBlurSig || nativeBlurMode == 0) {
+                        nativeBlurMode = Island.applyNativeGlassBlur(context, this, h / 2)
+                        if (nativeBlurMode != 0) nativeBlurSig = sig
+                    }
                 }
+                rebuildFallbackShaders(w, h)
+                if (nativeBlurMode == 0 && !skipBlurOnResize) post { applySystemGlass() }
             }
-            rebuildFallbackShaders(w, h)
-            if (nativeBlurMode == 0 && !skipBlurOnResize) post { applySystemGlass() }
         }
         val fw = w.toFloat()
         val fh = h.toFloat()
@@ -2362,11 +2500,22 @@ internal object Island {
     // 荣耀音乐锁屏模式状态
     @Volatile var musicKeyguardHooked = false
     @Volatile private var musicKeyguardActive = false
+    // 记忆原生音乐锁屏上次停留的页面模式（MUSICKEYGUARD=专辑封面页 / MUSICKEYGUARDLYRIC=歌词页），
+    // 收成胶囊、切到其它胶囊卡、展开大卡后再点媒体胶囊重新进入时恢复到上次页面
+    @Volatile private var nativeMusicRememberedMode = "MUSICKEYGUARD"
     val mkEnterBlockedCall = ThreadLocal<Boolean>()
 
     // 荣耀原生媒体面板状态
     @Volatile private var mediaPanelRef: WeakReference<Any>? = null
     @Volatile private var mediaDataRef: WeakReference<Any>? = null
+
+    /** v1.7.2-test12：读取原生媒体面板当前播放应用的 appUid，供胶囊音频流光匹配 Visualizer 会话 */
+    fun currentMediaAppUid(): Int {
+        return try {
+            val data = mediaDataRef?.get() ?: return -1
+            (XposedHelpers.getObjectField(data, "appUid") as? Int) ?: -1
+        } catch (_: Throwable) { -1 }
+    }
 
     // 荣耀原生快捷按钮同步取色（与手电筒/相机同源，默认中性微白毛玻璃，不发蓝发黑）
     @Volatile var nativeBackplaneColor: Int = Color.argb(46, 255, 255, 255)
@@ -2411,16 +2560,120 @@ internal object Island {
     }
 
     /**
+     * v1.7.2-test11：胶囊玻璃材质与系统同步。
+     * 直接把胶囊注册为 SystemUI 原生 ViewRenderService 的视图数据提供器（元素类型取 BACKPLANE_RECTANGLE，
+     * 与手电筒/相机背景同一份 business_config.json 配置），由系统 GlassEffectStrategy 按当前主题
+     * （通透/磨砂、透明模式、深浅色、时钟取色、窗口模糊/静态位图）动态生成 HnMaterial 与背景色，
+     * 并在系统切换透明模式/壁纸/时钟颜色时自动随系统刷新，不再写死一套 ViewBlur 参数。
+     */
+    private val capsuleGlassProviders = ConcurrentHashMap<View, Any>()
+
+    private fun buildCapsuleGlassProvider(ctx: Context, view: View): Any? {
+        val cl = LockIslandHook.systemUiClassLoader ?: return null
+        val iface = XposedHelpers.findClass("com.hihonor.keyguardengine.viewrenderplugin.IViewDataProvider", cl)
+        val viewTypeCls = XposedHelpers.findClass("com.hihonor.keyguard.colorpick.ViewType", cl)
+        val bottomBackplane = XposedHelpers.getStaticObjectField(viewTypeCls, "BOTTOM_TOOL_BACKPLANE")
+        val rectBackplane = XposedHelpers.getStaticObjectField(viewTypeCls, "BUTTON_FRAME_BACKPLANE")
+        val rectPair = XposedHelpers.callMethod(rectBackplane, "getValue")
+        val elementType = XposedHelpers.callMethod(rectPair, "getSecond")
+        val pairCls = Class.forName("kotlin.Pair", false, cl)
+        val uniquePair = pairCls.getConstructor(Any::class.java, Any::class.java)
+            .newInstance("honorlive_capsule_backplane_${System.identityHashCode(view)}", elementType)
+        val providerCls = XposedHelpers.findClass(
+            "com.hihonor.keyguard.colorpick.viewdataprovider.BottomToolBackplaneDataProvider", cl
+        )
+        val baseProvider = providerCls.getConstructor(View::class.java, viewTypeCls).newInstance(view, bottomBackplane)
+
+        val handler = object : InvocationHandler {
+            override fun invoke(proxy: Any?, method: java.lang.reflect.Method?, args: Array<out Any?>?): Any? {
+                val name = method?.name ?: return null
+                return when (name) {
+                    "getBlueViewList" -> java.util.Collections.singletonList(view)
+                    "getViewType" -> uniquePair
+                    "onColorUpdated" -> {
+                        val reason = (args?.getOrNull(1) as? Int) ?: 0
+                        if (reason != 100) {
+                            try {
+                                Island.onBottomToolBackplaneColorUpdated(args?.getOrNull(0))
+                            } catch (_: Throwable) {}
+                        }
+                        null
+                    }
+                    "onBlurApplied" -> null
+                    "equals" -> proxy === args?.getOrNull(0)
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "toString" -> "HonorLiveCapsuleGlassProvider"
+                    else -> {
+                        val callArgs: Array<out Any?> = args ?: emptyArray<Any?>()
+                        method.invoke(baseProvider, *callArgs)
+                    }
+                }
+            }
+        }
+        return Proxy.newProxyInstance(cl, arrayOf(iface), handler)
+    }
+
+    fun registerOrRefreshCapsuleSystemGlass(ctx: Context, view: View): Boolean {
+        val cl = LockIslandHook.systemUiClassLoader ?: return false
+        val mgrCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_ENGINE_MGR_CLASS, cl)
+        val mgr = XposedHelpers.callStaticMethod(mgrCls, "getInstance") ?: return false
+        val svc = XposedHelpers.callMethod(mgr, "getViewRenderService") ?: return false
+        val iface = XposedHelpers.findClass("com.hihonor.keyguardengine.viewrenderplugin.IViewDataProvider", cl)
+        val renderIface = XposedHelpers.findClass(
+            "com.hihonor.keyguardengine.viewrenderplugin.IKeyguardEngineViewRender", cl
+        )
+        val existing = capsuleGlassProviders[view]
+        if (existing != null) {
+            renderIface.getMethod("updateAppearance", iface, Int::class.javaPrimitiveType).invoke(svc, existing, 0)
+            return true
+        }
+        val provider = buildCapsuleGlassProvider(ctx, view) ?: return false
+        renderIface.getMethod("registerViewDataProvider", iface).invoke(svc, provider)
+        capsuleGlassProviders[view] = provider
+        LockIslandHook.diag("glass: system-synced capsule provider registered ${view.width}x${view.height}")
+        return true
+    }
+
+    fun unregisterCapsuleSystemGlass(view: View) {
+        val provider = capsuleGlassProviders.remove(view) ?: return
+        try {
+            val cl = LockIslandHook.systemUiClassLoader ?: return
+            val mgrCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_ENGINE_MGR_CLASS, cl)
+            val mgr = XposedHelpers.callStaticMethod(mgrCls, "getInstance") ?: return
+            val svc = XposedHelpers.callMethod(mgr, "getViewRenderService") ?: return
+            val iface = XposedHelpers.findClass("com.hihonor.keyguardengine.viewrenderplugin.IViewDataProvider", cl)
+            val renderIface = XposedHelpers.findClass(
+                "com.hihonor.keyguardengine.viewrenderplugin.IKeyguardEngineViewRender", cl
+            )
+            renderIface.getMethod("unRegisterViewDataProvider", iface).invoke(svc, provider)
+        } catch (t: Throwable) {
+            LockIslandHook.diag("glass: unregister capsule provider failed: ${t.message}")
+        }
+    }
+
+    /**
      * 主胶囊原生玻璃下发：
-     * - 返回 2：按荣耀 MagicOS 11 ViewBlur.blurIconBackground / GlassEffectStrategy 同款液态玻璃参数自建 HnMaterial，
-     *   HnMaterialOpt 动态跟随 shouldUseWindowBackdrop(ctx) 设置 setLayerBackdrop(wb)（不走 setLayer(true)），
-     *   普通锁屏采样实时锁屏壁纸、音乐锁屏实时采样 MusicKeyguardContainer 封面模糊背景，
-     *   与两侧手电筒/相机完全同源且避免音乐播控下半部分流光闪烁；
+     * - 返回 3（v1.7.2-test11 首选）：注册到 SystemUI 原生 ViewRenderService，直接使用系统背板玻璃配置
+     *   （business_config.json 的 BACKPLANE_RECTANGLE / GlassEffectStrategy），随通透模式、透明模式、
+     *   深浅色、时钟取色与窗口模糊状态自动同步系统玻璃；
+     * - 返回 2：系统渲染服务不可用时的回退，按 ViewBlur 同款参数自建 HnMaterial + 动态 layerBackdrop；
      * - 返回 1：回退 KeyguardBlurUtils.drawBlurEffect 原生 GPU 毛玻璃；
      * - 返回 0：未启用，交由 applySystemGlass() 走 HnMaterial/区域模糊回退。
      */
     fun applyNativeGlassBlur(ctx: Context, view: View, cornerRadiusPx: Int): Int {
         val cl = LockIslandHook.systemUiClassLoader ?: return 0
+        try {
+            if (view.height > 0 && registerOrRefreshCapsuleSystemGlass(ctx, view)) {
+                val gSig = "system-sync:${view.width}x${view.height}"
+                if (lastLoggedGlassSig != gSig) {
+                    lastLoggedGlassSig = gSig
+                    LockIslandHook.diag("glass: system-synced glass applied (${view.width}x${view.height})")
+                }
+                return 3
+            }
+        } catch (t: Throwable) {
+            LockIslandHook.diag("glass: system-synced glass fallback: ${t.message}")
+        }
         try {
             val blurCls = XposedHelpers.findClass(LockIslandHook.KEYGUARD_BLUR_UTILS_CLASS, cl)
             val open = try {
@@ -2428,7 +2681,7 @@ internal object Island {
             } catch (_: Throwable) { false }
             if (!open) return 0
 
-            // 首选：与手电筒/相机按钮完全同参数的 HnMaterial 液态玻璃 + 动态 layerBackdrop（普通锁屏采壁纸，音乐锁屏采封面背景）
+            // 回退：与手电筒/相机按钮同参的 HnMaterial 液态玻璃 + 动态 layerBackdrop（普通锁屏采壁纸，音乐锁屏采封面背景）
             try {
                 val enableGlass = try {
                     XposedHelpers.callStaticMethod(blurCls, "isEnableGlass", ctx) as? Boolean ?: false
@@ -3053,20 +3306,32 @@ internal object Island {
 
     fun onMusicKeyguardModeChanging(modeName: String) {
         val entering = modeName != "NORMAL"
-        musicKeyguardActive = entering
-        LockIslandHook.diag("mk: changeMode -> $modeName (entering=$entering)")
+        val wasActive = musicKeyguardActive
         val list = synchronized(controllers) { controllers.values.toList() }
         if (entering) {
-            list.forEach { it.onEnteringMusicKeyguard() }
+            nativeMusicRememberedMode = modeName
+            musicKeyguardActive = true
+            if (!wasActive) {
+                LockIslandHook.diag("mk: changeMode -> $modeName (entering=true)")
+                list.forEach { it.onEnteringMusicKeyguard() }
+            } else {
+                // 已在原生音乐锁屏内：专辑封面页 ↔ 歌词页切换，只更新记忆模式，不重复触发进入收尾
+                LockIslandHook.diag("mk: changeMode -> $modeName (in-page switch, keep active)")
+            }
         } else {
+            musicKeyguardActive = false
+            LockIslandHook.diag("mk: changeMode -> NORMAL (entering=false)")
             list.forEach { it.onExitingMusicKeyguardImmediate() }
         }
     }
 
     fun onMusicKeyguardModeChanged(modeName: String) {
         val entering = modeName != "NORMAL"
-        musicKeyguardActive = entering
-        if (!entering) {
+        if (entering) {
+            nativeMusicRememberedMode = modeName
+            musicKeyguardActive = true
+        } else {
+            musicKeyguardActive = false
             val list = synchronized(controllers) { controllers.values.toList() }
             list.forEach { it.onExitedMusicKeyguard() }
         }
@@ -3168,8 +3433,33 @@ internal object Island {
                     val mkInst = XposedHelpers.callStaticMethod(mkCls, "getInstance")
                     XposedHelpers.callMethod(mkInst, "getMediaData")
                 } catch (_: Throwable) { null }
-                XposedHelpers.callMethod(panel, "enterMusicKeyGuard", finalData, true)
-                LockIslandHook.diag("tap: albumCover -> enterMusicKeyGuard invoked")
+                val remembered = nativeMusicRememberedMode
+                val useLyric = if (remembered != "MUSICKEYGUARDLYRIC") {
+                    false
+                } else {
+                    try {
+                        val pkg = finalData?.let {
+                            try { XposedHelpers.getObjectField(it, "packageName") as? String } catch (_: Throwable) { null }
+                        }
+                        if (pkg.isNullOrEmpty()) true
+                        else XposedHelpers.callMethod(panel, "isSupportMusickeyguardAndLyric", pkg) as? Boolean ?: true
+                    } catch (_: Throwable) { true }
+                }
+                var invoked = false
+                if (useLyric) {
+                    try {
+                        XposedHelpers.callMethod(panel, "enterLyricKeyGuard", finalData, true)
+                        LockIslandHook.diag("tap: media capsule -> enterLyricKeyGuard invoked (remember=LYRIC)")
+                        invoked = true
+                    } catch (t: Throwable) {
+                        LockIslandHook.diag("enterLyricKeyGuard failed: ${t.message}, fallback to cover page")
+                    }
+                }
+                if (!invoked) {
+                    XposedHelpers.callMethod(panel, "enterMusicKeyGuard", finalData, true)
+                    val why = if (remembered == "MUSICKEYGUARDLYRIC") "lyric unsupported/fallback" else "remember=COVER"
+                    LockIslandHook.diag("tap: media capsule -> enterMusicKeyGuard invoked ($why)")
+                }
                 return true
             } catch (t: Throwable) {
                 LockIslandHook.diag("enterMusicKeyGuard failed: ${t.message}")
@@ -3365,16 +3655,35 @@ internal object Island {
                         Thread {
                             try {
                                 val text = buildLogSnapshot()
-                                val extras = Bundle().apply {
-                                    putString("text", text)
-                                    putLong("at", System.currentTimeMillis())
+                                val at = System.currentTimeMillis()
+                                val session = System.nanoTime().let { if (it == 0L) 1L else it }
+                                val chunkSize = 160_000
+                                val total = ((text.length + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+                                var ok = true
+                                var err: String? = null
+                                for (i in 0 until total) {
+                                    val start = i * chunkSize
+                                    val end = minOf(text.length, start + chunkSize)
+                                    val extras = Bundle().apply {
+                                        putLong("session", session)
+                                        putInt("index", i)
+                                        putInt("total", total)
+                                        putString("chunk", text.substring(start, end))
+                                        putLong("at", at)
+                                    }
+                                    val result = appCtx.contentResolver.call(
+                                        Uri.parse("content://${Config.LOG_BRIDGE_AUTHORITY}"),
+                                        "deliverLogChunk", null, extras
+                                    )
+                                    if (result?.getBoolean("ok") != true) {
+                                        ok = false
+                                        err = result?.getString("error") ?: "no result"
+                                        break
+                                    }
                                 }
-                                val result = appCtx.contentResolver.call(
-                                    Uri.parse("content://${Config.LOG_BRIDGE_AUTHORITY}"),
-                                    "deliverLog", null, extras
-                                )
                                 LockIslandHook.diag(
-                                    "log-export: delivered chars=${text.length} ok=${result?.getBoolean("ok") == true}"
+                                    "log-export: delivered chunks=$total chars=${text.length} ok=$ok" +
+                                        (err?.let { " err=$it" } ?: "")
                                 )
                             } catch (t: Throwable) {
                                 LockIslandHook.diag("log-export: failed ${t.javaClass.simpleName}: ${t.message}")
@@ -3434,6 +3743,10 @@ internal object Island {
         /** v1.2.7 参考 ColorOS 锁屏岛：轻弹簧的顺滑展开/回弹曲线，无生硬弹跳 */
         private val islandSpringOut = PathInterpolator(0.16f, 1f, 0.3f, 1f)
         private val islandSpringSettle = PathInterpolator(0.18f, 1f, 0.32f, 1f)
+        // v1.7.2-test1 借用 ColorOS 17 流体云动画 token：200ms 过冲展开 + 500ms 收束
+        private val oppoOpenCurve = PathInterpolator(0.3f, 0.0f, 0.1f, 1.0f)
+        private val oppoSettleCurve = PathInterpolator(0.17f, 0.23f, 0.83f, 0.95f)
+        private val oppoSeizeCurve = PathInterpolator(0.33f, 0.0f, 0.67f, 1.0f)
 
         private class CardSlotViews(
             val root: LinearLayout,
@@ -3527,6 +3840,7 @@ internal object Island {
         private val flashlightListener: (FlashlightInfo) -> Unit = { info ->
             handler.post {
                 try {
+                    try { if (!info.on) livePanel?.stopFlashlightSos(restoreTorch = false) } catch (_: Throwable) {}
                     try { syncNativeFlashlightHidden() } catch (_: Throwable) {}
                     val hasCard = cards.any { it.flashlight != null }
                     if (info.on != hasCard) {
@@ -3547,6 +3861,7 @@ internal object Island {
         private var pinnedCardId: String? = null
         private var activeMediaCtrl: MediaController? = null
         private var showingMusic = false
+        private var lastMediaFlowLightCfg: Boolean? = null
 
         // 锁屏沉浸实况窗状态（华为 Live View 锁屏体验的 MagicOS 实现）
         private var liveRoot: FrameLayout? = null
@@ -3606,6 +3921,17 @@ internal object Island {
         private var lastNativeMusicProbeAt = 0L
         private var liveMorphM = 1f
         private var liveMorphAnimator: ValueAnimator? = null
+        // v1.7.2-test25 收起形变尾段提前显形真实胶囊并让卡片本体淡出，消除末段“半透明卡片玻璃胶囊”闪一下
+        private var liveClosingMorph = false
+        private var liveCloseCapsuleRevealed = false
+        // v1.7.2-test26 收起时地图保持不透明到真实胶囊显形后再一起交叉淡出（阈值提前到 0.55，消除地图先淡掉留下的透明洞）
+        private val liveCloseRevealM = 0.55f
+        // v1.7.2-test26 展开导航卡：真实胶囊保留在卡片下方作底，卡片整体 alpha 0→1 交叉淡入，到阈值后隐藏胶囊
+        private var liveMorphOpening = false
+        private var liveOpenCapsuleKept = false
+        private val liveOpenCardRevealM = 0.42f
+        // v1.7.2-test27 记录正在收起的卡片 id：尾段真实胶囊与收尾 tick 都固定落定回这张卡片的胶囊，不再被旧 pinned 换回别的卡
+        private var liveClosedCardId: String? = null
         /** v1.2.0 下滑手势隐藏底部胶囊：隐藏后直到解锁/进入音乐锁屏前不再显示 */
         private var liveCapsuleHidden = false
         /** v1.2.7 全屏页展开时底部胶囊只显示“其它服务”，没有其它服务则整体隐藏 */
@@ -3626,6 +3952,10 @@ internal object Island {
         private var liveStickyCard: IslandCard? = null
         private var liveLastScreenOnAt = 0L
         private var screenInteractive = true
+        // v1.7.2 功耗优化：熄屏/AOD 停止 tick/时钟轮询（改由亮屏广播唤醒）；解锁态降频到 1.5s
+        private var lastBaseLocked = true
+        private var tickLoopRunnable: Runnable? = null
+        private var clockLoopRunnable: Runnable? = null
         private var screenPowerReceiver: BroadcastReceiver? = null
         private var recorderAmpReceiver: BroadcastReceiver? = null
         private var lastLiveCapsuleSig = ""
@@ -3661,8 +3991,13 @@ internal object Island {
         private var liveDownY = 0f
         private var liveDesiredH = 0
         private var liveCardW = 0
+        private var liveCardSide = 0
         private var liveCardTop = 0
         private var liveCardH = 0
+        // v1.7.2-test28 尾段显形已经直接渲染过的卡片 id：收尾 tick 若落到同一张卡就不再重绑内容，避免尾段再闪一下
+        private var liveRevealedCardId: String? = null
+        // v1.7.2-test28 收起开始时若底部还显示“其它服务”胶囊（如媒体），先随卡片前段平滑淡出再隐藏，不要瞬间 GONE 跳一下
+        private var liveCloseOtherFading = false
         private var livePrevPinned: String? = null
         private var livePrevSaved = false
         private var lastLiveGeomSig = ""
@@ -3683,6 +4018,9 @@ internal object Island {
         private var notifHideAnim: ValueAnimator? = null
         // v1.3.37 亮屏 3 秒置顶期间抑制系统唤醒引起的通知内容刷新，不轮播最近/单条通知
         private var notifWakeSuppressUntil: Long = 0L
+        // v1.7.2-test4 3 秒展示/动画进行中到达的新消息事件暂存，空闲后立即补播新消息弹出并重新计时 3 秒
+        private val pendingFreshEventIds = HashSet<String>()
+        private var pendingFreshEventAt = 0L
         // v1.3.35 普通通知内容签名（检测同一通知 key 的新消息更新）与每个通知最近到达/更新时间（用于聚合图标排序）
         private var lastNormalSigs: Map<String, String> = emptyMap()
         private val normalRecencyAt = HashMap<String, Long>()
@@ -3705,6 +4043,7 @@ internal object Island {
         private var capsuleHostWidthNow = 0
         private var capsuleHostWidthGoal = -1
         private var capsuleHostWidthAnim: ValueAnimator? = null
+        private var capsulePhaseAnim: ValueAnimator? = null
         private var morphAnim: ValueAnimator? = null
         private var lastMorphBlurPx = -1f
         private val dropletClipPath = Path()
@@ -3737,6 +4076,213 @@ internal object Island {
         private var wakeArriveFiredForScreenOn = false
         private var nativeStackRehideDiagAt = 0L
 
+        // v1.7.2-test3 场景调度层（借用 ColorOS 17 AnimatorPlayer 冲突策略）：同一时刻只让一个动画场景驱动胶囊/卡片。
+        // 新场景进入时按 PREEMPT 策略先让旧场景“打断收尾”到确定终态，再播新场景；不改任何动画时长/曲线/触发条件。
+        private enum class AnimScene(val tag: String) {
+            CAPSULE_PHASE("capsule"),
+            SINGLE_ARRIVE("singleArrive"),
+            NOTIF_POP("notifPop"),
+            NOTIF_MERGE("notifMerge"),
+            NOTIF_HIDE("notifHide"),
+            DECK_SWITCH("deckSwitch"),
+        }
+
+        private class ActiveAnimScene(
+            val scene: AnimScene,
+            val token: Long,
+            val deadline: Long,
+            val settle: () -> Unit,
+        )
+
+        private var activeAnimScene: ActiveAnimScene? = null
+        private var animSceneToken = 0L
+        private val textFadeAnims = HashMap<TextView, ValueAnimator>()
+        private val textFadePending = HashMap<TextView, CharSequence>()
+        private val s4AInterp = PathInterpolator(0.4f, 0.0f, 0.47f, 1.0f)
+
+        private fun sceneClearIf(scene: AnimScene) {
+            val cur = activeAnimScene ?: return
+            if (cur.scene == scene) {
+                activeAnimScene = null
+                LockIslandHook.diag("scene: clear ${cur.scene.tag} token=${cur.token}")
+            }
+        }
+
+        private fun sceneClearExcept(keep: AnimScene) {
+            val cur = activeAnimScene ?: return
+            if (cur.scene == keep) return
+            activeAnimScene = null
+            LockIslandHook.diag("scene: reset clears ${cur.scene.tag} token=${cur.token}")
+        }
+
+        private fun interruptActiveScene(reason: String) {
+            val old = activeAnimScene ?: return
+            activeAnimScene = null
+            LockIslandHook.diag("scene: interrupt old=${old.scene.tag} token=${old.token} by=$reason -> settle")
+            try { old.settle() } catch (t: Throwable) { LockIslandHook.diag("scene: interrupt settle error ${t.message}") }
+        }
+
+        private fun sceneBegin(scene: AnimScene, durationMs: Long, settle: () -> Unit): Long {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val old = activeAnimScene
+            if (old != null) {
+                activeAnimScene = null
+                val reason = if (now > old.deadline) "STALE" else "PREEMPT"
+                LockIslandHook.diag("scene: conflict old=${old.scene.tag} -> new=${scene.tag} policy=$reason settle=old")
+                try { old.settle() } catch (t: Throwable) { LockIslandHook.diag("scene: settle old=${old.scene.tag} error ${t.message}") }
+            }
+            animSceneToken += 1L
+            val token = animSceneToken
+            activeAnimScene = ActiveAnimScene(scene, token, now + durationMs + 160L, settle)
+            LockIslandHook.diag("scene: begin ${scene.tag} token=$token dur=${durationMs}ms")
+            return token
+        }
+
+        private fun sceneEnd(scene: AnimScene, token: Long) {
+            val cur = activeAnimScene
+            if (cur != null && cur.scene == scene && cur.token == token) {
+                activeAnimScene = null
+                LockIslandHook.diag("scene: end ${scene.tag} token=$token")
+            }
+        }
+
+        private fun ensureSceneIfStale(now: Long = android.os.SystemClock.elapsedRealtime()) {
+            val cur = activeAnimScene ?: return
+            if (now <= cur.deadline) return
+            activeAnimScene = null
+            LockIslandHook.diag("scene: stale ${cur.scene.tag} token=${cur.token} late=${now - cur.deadline}ms -> settle")
+            try { cur.settle() } catch (t: Throwable) { LockIslandHook.diag("scene: stale settle error ${t.message}") }
+        }
+
+        private fun settleCapsulePhaseScene() {
+            val wasExpanded = expanded
+            cancelCapsulePhaseAnim()
+            val host = capsuleHost
+            if (host != null) {
+                settleCapsuleHostNow(host)
+                if (wasExpanded && host.visibility == View.VISIBLE) {
+                    host.visibility = View.GONE
+                    root?.visibility = View.GONE
+                }
+                if (wasExpanded) restoreBackLayerAfterExpand()
+            }
+        }
+
+        private fun settleSingleArriveScene() {
+            cancelSingleNotifArrive(reset = true)
+        }
+
+        private fun settleNotifPopScene() {
+            val a = newNotifPopAnim
+            newNotifPopAnim = null
+            if (a != null) {
+                try { a.removeAllUpdateListeners() } catch (_: Throwable) {}
+                try { a.removeAllListeners() } catch (_: Throwable) {}
+                try { a.cancel() } catch (_: Throwable) {}
+            }
+            finishNewNotificationPop()
+        }
+
+        private fun settleNotifMergeScene() {
+            val a = notifMergeAnim
+            notifMergeAnim = null
+            if (a != null) {
+                try { a.removeAllUpdateListeners() } catch (_: Throwable) {}
+                try { a.removeAllListeners() } catch (_: Throwable) {}
+                try { a.cancel() } catch (_: Throwable) {}
+            }
+            finishNotificationMergeAnimation()
+        }
+
+        private fun settleNotifHideScene() {
+            val a = notifHideAnim
+            notifHideAnim = null
+            if (a != null) {
+                try { a.removeAllUpdateListeners() } catch (_: Throwable) {}
+                try { a.removeAllListeners() } catch (_: Throwable) {}
+                try { a.cancel() } catch (_: Throwable) {}
+            }
+            finishNotificationHideToCard()
+        }
+
+        /** v1.7.2-test3 胶囊宽度变化时的内容动态模糊（0→3dp→0），与 OPPO WidthChangeAnimatorFragment 一致 */
+        private fun applyCapsuleResizeBlur(px: Float) {
+            val v = capsuleContent ?: return
+            try {
+                if (px > 0.05f) v.setRenderEffect(RenderEffect.createBlurEffect(px, px, Shader.TileMode.CLAMP))
+                else v.setRenderEffect(null)
+            } catch (_: Throwable) {}
+        }
+
+        private fun clearCapsuleResizeBlur() { applyCapsuleResizeBlur(0f) }
+
+        /** v1.7.2-test3 文字切换柔化：旧字淡出→换字→新字淡入；动画中来新值只记最后一个，播完再接 */
+        private fun softSwapText(tv: TextView, target: CharSequence) {
+            if (textFadeAnims.containsKey(tv)) {
+                textFadePending[tv] = target
+                return
+            }
+            val targetStr = target.toString()
+            if ((tv.text?.toString() ?: "") == targetStr) {
+                tv.alpha = 1f
+                return
+            }
+            val anim = ValueAnimator.ofFloat(0f, 1f)
+            anim.duration = 260L
+            anim.addUpdateListener { va ->
+                val q = (va.animatedValue as? Float ?: 1f).coerceIn(0f, 1f)
+                if (q < 0.30f) {
+                    tv.alpha = 1f - 0.85f * (q / 0.30f)
+                } else {
+                    if ((tv.text?.toString() ?: "") != targetStr) tv.text = target
+                    if (q < 0.42f) {
+                        tv.alpha = 0.15f
+                    } else {
+                        val t = ((q - 0.42f) / 0.58f).coerceIn(0f, 1f)
+                        val e = 1f - (1f - t) * (1f - t)
+                        tv.alpha = 0.15f + 0.85f * e
+                    }
+                }
+            }
+            anim.addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (textFadeAnims[tv] === animation) textFadeAnims.remove(tv)
+                    if ((tv.text?.toString() ?: "") != targetStr) tv.text = target
+                    tv.alpha = 1f
+                    val pend = textFadePending.remove(tv)
+                    if (pend != null && (tv.text?.toString() ?: "") != pend.toString()) softSwapText(tv, pend)
+                }
+            })
+            textFadeAnims[tv] = anim
+            anim.start()
+        }
+
+        private fun maybeSoftSwapSlotText(
+            slot: CardSlotViews,
+            oldTitle: CharSequence?,
+            oldSub: CharSequence?,
+            oldTitleStr: String,
+            oldSubStr: String,
+        ) {
+            if (!screenInteractive || expanded || swipingCard || animatingDeckSwitch || animatingCapsule || liveMorphActive || liveWindowOpen) return
+            val newTitle = slot.title.text
+            val newSub = slot.sub.text
+            val newTitleStr = newTitle?.toString() ?: ""
+            val newSubStr = newSub?.toString() ?: ""
+            if (oldTitleStr.isNotEmpty() && newTitleStr != oldTitleStr &&
+                slot.title.visibility == View.VISIBLE && slot.title.width > 0 && slot.title.height > 0
+            ) {
+                slot.title.text = oldTitle ?: ""
+                softSwapText(slot.title, newTitle ?: "")
+            }
+            if (oldSubStr.isNotEmpty() && newSubStr != oldSubStr &&
+                slot.sub.visibility == View.VISIBLE && slot.sub.width > 0 && slot.sub.height > 0
+            ) {
+                slot.sub.text = oldSub ?: ""
+                softSwapText(slot.sub, newSub ?: "")
+            }
+        }
+
         private fun applyRoleInteractivity(cap: LiquidGlassCapsuleView, slot: CardSlotViews, isFront: Boolean) {
             cap.isFrontRole = isFront
             cap.isClickable = isFront
@@ -3745,6 +4291,7 @@ internal object Island {
             if (!isFront) {
                 cap.onPressEnd()
                 cap.setPullHighlight(0f)
+                cap.setMusicFlowLight(false, false, -1)
             }
         }
 
@@ -4114,11 +4661,13 @@ internal object Island {
                 back.scaleX = backRestScale
                 back.scaleY = backRestScale
                 back.alpha = backRestAlpha
+                back.visibility = if (cards.size > 1) View.VISIBLE else View.GONE
             }
             backSlot?.root?.let { bc ->
                 bc.animate().cancel()
                 bc.alpha = currentBackRestContentAlpha()
                 bc.translationX = 0f
+                bc.visibility = View.VISIBLE
             }
             if (capsuleBaseSideMargin >= 0) {
                 val goal = frontHostWidthGoal()
@@ -4126,10 +4675,39 @@ internal object Island {
                 applyCapsuleHostWidthPx(resolveHostWidthPx(goal), freezeBlur = false)
                 releaseDeckBlurFreeze()
             }
+            clearCapsuleResizeBlur()
+            sceneClearExcept(AnimScene.CAPSULE_PHASE)
+        }
+
+        private fun cancelCapsulePhaseAnim() {
+            val a = capsulePhaseAnim
+            capsulePhaseAnim = null
+            if (a != null) {
+                try { a.removeAllUpdateListeners() } catch (_: Throwable) {}
+                try { a.removeAllListeners() } catch (_: Throwable) {}
+                try { a.cancel() } catch (_: Throwable) {}
+            }
+            animatingCapsule = false
+            capsuleAnimDeadline = 0L
+            try { capsule?.resumeNativeEffectAfterShrink() } catch (_: Throwable) {}
+            sceneClearIf(AnimScene.CAPSULE_PHASE)
+        }
+
+        private fun settleCapsuleHostNow(host: android.view.View) {
+            host.animate().cancel()
+            host.alpha = 1f
+            host.scaleX = 1f
+            host.scaleY = 1f
+            host.translationY = 0f
         }
 
         /** v1.3.71 展开前清掉上拉手势留在胶囊外壳上的拉伸/位移形变，避免隐藏后残留到下次亮屏 */
         private fun resetCapsuleOuterForExpand() {
+            cancelCapsulePhaseAnim()
+            val oldWidthAnim = capsuleHostWidthAnim
+            capsuleHostWidthAnim = null
+            try { oldWidthAnim?.cancel() } catch (_: Throwable) {}
+            clearCapsuleResizeBlur()
             capsule?.let { cap ->
                 cap.animate().cancel()
                 cap.translationX = 0f
@@ -4158,6 +4736,38 @@ internal object Island {
                 bc.animate().cancel()
                 bc.alpha = currentBackRestContentAlpha()
                 bc.translationX = 0f
+            }
+        }
+
+        /** v1.7.2-test4 展开缩小时先隐藏后景玻璃卡，避免前后两层胶囊一起缩放淡化产生拖影 */
+        private fun hideBackLayerForExpand() {
+            backCapsule?.let { b ->
+                b.animate().cancel()
+                b.alpha = 0f
+                // v1.7.2-test5 HnMaterial 原生液态玻璃不随 View.alpha 完全消失，必须切 INVISIBLE 才能彻底停绘后景卡
+                b.visibility = View.INVISIBLE
+            }
+            backSlot?.root?.let { bc ->
+                bc.animate().cancel()
+                bc.alpha = 0f
+            }
+        }
+
+        private fun restoreBackLayerAfterExpand() {
+            backCapsule?.let { b ->
+                b.animate().cancel()
+                b.translationX = 0f
+                b.translationY = backRestTy()
+                b.scaleX = backRestScale
+                b.scaleY = backRestScale
+                b.alpha = backRestAlpha
+                b.visibility = if (cards.size > 1) View.VISIBLE else View.GONE
+            }
+            backSlot?.root?.let { bc ->
+                bc.animate().cancel()
+                bc.translationX = 0f
+                bc.alpha = currentBackRestContentAlpha()
+                bc.visibility = View.VISIBLE
             }
         }
 
@@ -4215,6 +4825,7 @@ internal object Island {
         }
 
         private fun resetCapsuleAnimProps() {
+            cancelCapsulePhaseAnim()
             val host = capsuleHost ?: return
             host.animate().cancel()
             animatingCapsule = false
@@ -4596,6 +5207,7 @@ internal object Island {
             if (pendingHostAnim != null) {
                 capsuleHostWidthAnim = null
                 try { pendingHostAnim.cancel() } catch (_: Throwable) {}
+                clearCapsuleResizeBlur()
             }
             val maxSlide = Math.max(cap.width * 0.52f, dpf(112f))
             val progress = (Math.abs(dx) / maxSlide).coerceIn(0f, 1f)
@@ -4704,24 +5316,30 @@ internal object Island {
                 ?.setDuration(180L)
                 ?.setInterpolator(easeOut)
                 ?.start()
-            backSlot?.root?.animate()
-                ?.alpha(currentBackRestContentAlpha())
-                ?.setDuration(200L)
-                ?.setInterpolator(easeOut)
-                ?.start()
-            backCapsule?.animate()
-                ?.translationY(backRestTy())
-                ?.scaleX(backRestScale)
-                ?.scaleY(backRestScale)
-                ?.alpha(backRestAlpha)
-                ?.setDuration(210L)
-                ?.setInterpolator(easeOut)
-                ?.withEndAction {
-                    if (!swipingCard && !animatingDeckSwitch && cards.size > 1) {
-                        ensureBackPreviewCard(activeCardIndex + 1)
+            backSlot?.root?.let { bc ->
+                if (cards.size > 1) bc.visibility = View.VISIBLE
+                bc.animate()
+                    .alpha(currentBackRestContentAlpha())
+                    .setDuration(200L)
+                    .setInterpolator(easeOut)
+                    .start()
+            }
+            backCapsule?.let { b ->
+                if (cards.size > 1) b.visibility = View.VISIBLE
+                b.animate()
+                    .translationY(backRestTy())
+                    .scaleX(backRestScale)
+                    .scaleY(backRestScale)
+                    .alpha(backRestAlpha)
+                    .setDuration(210L)
+                    .setInterpolator(easeOut)
+                    .withEndAction {
+                        if (!swipingCard && !animatingDeckSwitch && cards.size > 1) {
+                            ensureBackPreviewCard(activeCardIndex + 1)
+                        }
                     }
-                }
-                ?.start()
+                    .start()
+            }
         }
 
         /** 越过阈值：恢复 v1.3.23 原始切卡动画（主胶囊向滑动方向滑出并缩小淡出，背板卡上浮接班） */
@@ -4730,11 +5348,31 @@ internal object Island {
                 springDeckBackToRest()
                 return
             }
-            val cap = capsule ?: return
-            val content = capsuleContent ?: return
-            val back = backCapsule ?: return
-            val backContent = backSlot?.root
             val nextIdx = (activeCardIndex + delta + cards.size) % cards.size
+            val deckFinishFlag = booleanArrayOf(false)
+            val settleDeck: () -> Unit = settle@{
+                if (deckFinishFlag[0]) return@settle
+                deckFinishFlag[0] = true
+                val c = capsule
+                val cc = capsuleContent
+                val b = backCapsule
+                val bc = backSlot?.root
+                try { c?.animate()?.cancel() } catch (_: Throwable) {}
+                try { cc?.animate()?.cancel() } catch (_: Throwable) {}
+                try { b?.animate()?.cancel() } catch (_: Throwable) {}
+                try { bc?.animate()?.cancel() } catch (_: Throwable) {}
+                if (c != null && cc != null && b != null) finishOriginalDeckSwitch(nextIdx, c, cc, b, bc)
+                else animatingDeckSwitch = false
+            }
+            val sceneTok = sceneBegin(AnimScene.DECK_SWITCH, 155L, settleDeck)
+            val cap = capsule
+            val content = capsuleContent
+            val back = backCapsule
+            if (cap == null || content == null || back == null) {
+                sceneEnd(AnimScene.DECK_SWITCH, sceneTok)
+                return
+            }
+            val backContent = backSlot?.root
             ensureBackPreviewCard(nextIdx)
             animatingDeckSwitch = true
             val hostGoal = targetHostWidthGoal(delta)
@@ -4779,7 +5417,13 @@ internal object Island {
                 .alpha(0f)
                 .setDuration(155L)
                 .setInterpolator(easeInOut)
-                .withEndAction { finishOriginalDeckSwitch(nextIdx, cap, content, back, backContent) }
+                .withEndAction {
+                    if (!deckFinishFlag[0]) {
+                        deckFinishFlag[0] = true
+                        finishOriginalDeckSwitch(nextIdx, cap, content, back, backContent)
+                    }
+                    sceneEnd(AnimScene.DECK_SWITCH, sceneTok)
+                }
                 .start()
         }
 
@@ -4820,6 +5464,20 @@ internal object Island {
             val curCard = cards[safeIdx]
             showingMusic = curCard.tier == CardTier.MUSIC && curCard.media != null
             activeMediaCtrl = if (showingMusic) curCard.media else null
+            if (showingMusic) {
+                // v1.7.2-test22：后景预览绑定媒体卡时不会更新主壳颜色，横滑升为前景后必须按当前封面重新取主色，
+                // 否则会沿用该壳之前装过的普通/免打扰卡片颜色（如睡眠情景的青色 #5CCACC）。
+                frontSlot?.art?.drawable?.let { drw ->
+                    val c = sampleVibrantColor(drw)
+                    capsule?.setAccentColor(c)
+                    LockIslandHook.diag("flow: swipe accent=#${Integer.toHexString(c)}")
+                }
+            }
+            capsule?.setMusicFlowLight(
+                showingMusic,
+                showingMusic && curCard.playing,
+                if (showingMusic) mediaFlowUid(curCard.pkg) else -1
+            )
             renderPageDots(cards.size, activeCardIndex)
             // 切卡完成：底层卡已升为主卡，立即按新主卡类型落定紧凑/全宽宿主宽度
             val settledGoal = frontHostWidthGoal()
@@ -4926,6 +5584,7 @@ internal object Island {
             val a = singleNotifArriveAnim
             singleNotifArriveAnim = null
             singleNotifArriveDeadline = 0L
+            sceneClearIf(AnimScene.SINGLE_ARRIVE)
             if (a != null) {
                 try { a.removeAllUpdateListeners() } catch (_: Throwable) {}
                 try { a.removeAllListeners() } catch (_: Throwable) {}
@@ -4956,70 +5615,72 @@ internal object Island {
             art.animate().cancel()
 
             val title = cards[0].title
-            val startTy = if (full) dpf(20f) else 0f
-            val peakScale = if (full) 1.015f else 1.012f
-            val startScale = if (full) 0.92f else 1f
+            // v1.7.2-test2 必须等胶囊完成真实布局再做宽度伸缩，否则软重启后首条通知会用错宽度/停在半程态
+            val capW = cap.width.takeIf { it > 0 }
+                ?: cap.measuredWidth.takeIf { it > 0 }
+                ?: 0
+            if (full && (capW <= 0 || cap.height <= 0 || capsuleBaseWidthPx <= 0)) {
+                LockIslandHook.diag("notif: single arrive skip (capsule not measured) capW=$capW capH=${cap.height} baseW=$capsuleBaseWidthPx")
+                resetSingleArriveProps()
+                return
+            }
+            val sceneTok = sceneBegin(AnimScene.SINGLE_ARRIVE, if (full) 700L else 190L) { settleSingleArriveScene() }
+            val compactScale = (dpf(80f) / capW).coerceIn(0.28f, 0.62f)
+            val overshootScale = 1f + dpf(16f) / capW
+            val startTy = if (full) dpf(6f) else 0f
+            val startScale = if (full) compactScale else 1f
             cap.translationX = 0f
             cap.rotation = 0f
             cap.translationY = startTy
             cap.scaleX = startScale
-            cap.scaleY = startScale
+            cap.scaleY = if (full) 1f else startScale
             cap.alpha = if (full) 0f else 1f
             cap.setPullHighlight(0f)
             content.alpha = if (full) 0f else 0.35f
-            content.translationY = if (full) dpf(6f) else dpf(4f)
+            content.translationY = if (full) dpf(4f) else dpf(4f)
             art.scaleX = if (full) 0.86f else 0.92f
             art.scaleY = if (full) 0.86f else 0.92f
 
-            val duration = if (full) 380L else 190L
+            val duration = if (full) 700L else 190L
             val anim = ValueAnimator.ofFloat(0f, 1f)
             anim.duration = duration
             anim.addUpdateListener { va ->
                 val q = (va.animatedValue as? Float ?: 1f).coerceIn(0f, 1f)
                 if (full) {
-                    val settleAt = 0.68f
-                    if (q < settleAt) {
-                        val t = q / settleAt
-                        val e = 1f - (1f - t) * (1f - t) * (1f - t) // easeOutCubic
-                        val sc = startScale + (peakScale - startScale) * e
+                    val stretchAt = 200f / 700f
+                    if (q < stretchAt) {
+                        val t = q / stretchAt
+                        val e = oppoOpenCurve.getInterpolation(t)
+                        val sc = compactScale + (overshootScale - compactScale) * e
                         cap.scaleX = sc
-                        cap.scaleY = sc
-                        cap.translationY = startTy * (1f - e) - dpf(2f) * e
-                        cap.alpha = (t * 1.8f).coerceIn(0f, 1f)
-                        val ct = ((t - 0.18f) / 0.82f).coerceIn(0f, 1f)
-                        val ce = 1f - (1f - ct) * (1f - ct)
-                        content.alpha = ce
-                        content.translationY = dpf(6f) * (1f - ce)
-                        val at = ((t - 0.08f) / 0.78f).coerceIn(0f, 1f)
-                        if (at < 0.62f) {
-                            val x = at / 0.62f
-                            val ae = 1f - (1f - x) * (1f - x)
-                            val asc = 0.86f + (1.06f - 0.86f) * ae
-                            art.scaleX = asc
-                            art.scaleY = asc
-                        } else {
-                            val x = (at - 0.62f) / 0.38f
-                            val ae = x * x * (3f - 2f * x)
-                            val asc = 1.06f + (1f - 1.06f) * ae
-                            art.scaleX = asc
-                            art.scaleY = asc
-                        }
+                        cap.scaleY = 1f
+                        cap.translationY = startTy * (1f - e) - dpf(1f) * e
+                        cap.alpha = (t * 2.5f).coerceIn(0f, 1f)
+                        content.alpha = 0f
+                        content.translationY = dpf(4f)
+                        art.scaleX = 0.86f
+                        art.scaleY = 0.86f
                     } else {
-                        val t = (q - settleAt) / (1f - settleAt)
-                        val e = t * t * (3f - 2f * t)
-                        val sc = peakScale + (1f - peakScale) * e
+                        val t = (q - stretchAt) / (1f - stretchAt)
+                        val e = oppoOpenCurve.getInterpolation(t)
+                        val sc = overshootScale + (1f - overshootScale) * e
                         cap.scaleX = sc
-                        cap.scaleY = sc
-                        cap.translationY = -dpf(2f) * (1f - e)
+                        cap.scaleY = 1f
+                        cap.translationY = -dpf(1f) * (1f - e)
                         cap.alpha = 1f
-                        content.alpha = 1f
-                        content.translationY = 0f
-                        art.scaleX = 1f
-                        art.scaleY = 1f
+                        val ct = ((t - 0.06f) / 0.42f).coerceIn(0f, 1f)
+                        val ce = oppoSettleCurve.getInterpolation(ct)
+                        content.alpha = ce
+                        content.translationY = dpf(4f) * (1f - ce)
+                        val at = (t / 0.55f).coerceIn(0f, 1f)
+                        val ae = 1f - (1f - at) * (1f - at)
+                        val asc = 0.86f + 0.14f * ae
+                        art.scaleX = asc
+                        art.scaleY = asc
                     }
                     // 液态玻璃边框一次很淡的高光脉冲
-                    val rimP = if (q < 0.72f) Math.sin((q / 0.72f) * Math.PI).toFloat() else 0f
-                    cap.setPullHighlight(rimP * 0.55f)
+                    val rimP = if (q > 0.04f && q < 0.86f) Math.sin(((q - 0.04f) / 0.82f) * Math.PI).toFloat() else 0f
+                    cap.setPullHighlight(rimP * 0.45f)
                 } else {
                     // 同一胶囊内容更新：轻微呼吸 + 新文字/图标轻刷新，不整体重播入场
                     val breathe = Math.sin(q * Math.PI).toFloat()
@@ -5051,6 +5712,7 @@ internal object Island {
                     singleNotifArriveAnim = null
                     singleNotifArriveDeadline = 0L
                     resetSingleArriveProps()
+                    sceneEnd(AnimScene.SINGLE_ARRIVE, sceneTok)
                     LockIslandHook.diag("notif: single arrive settled full=$full title=$title")
                 }
             })
@@ -5067,6 +5729,7 @@ internal object Island {
                 renderCurrentCard()
                 return
             }
+            val sceneTok = sceneBegin(AnimScene.NOTIF_POP, 480L) { settleNotifPopScene() }
             val oldFront = capsule
             val oldFrontSlot = frontSlot
             val newFront = backCapsule
@@ -5154,6 +5817,7 @@ internal object Island {
                         if (newNotifPopAnim !== animation) return
                         newNotifPopAnim = null
                         finishNewNotificationPop()
+                        sceneEnd(AnimScene.NOTIF_POP, sceneTok)
                     }
                 })
                 newNotifPopAnim = anim
@@ -5162,6 +5826,7 @@ internal object Island {
             } catch (t: Throwable) {
                 newNotifPopAnim = null
                 animatingDeckSwitch = false
+                sceneEnd(AnimScene.NOTIF_POP, sceneTok)
                 try { refreshDeckGlassBlur(force = true) } catch (_: Throwable) {}
                 LockIslandHook.diag("notif: pop error ${t.message} -> fallback render")
                 renderCurrentCard()
@@ -5233,6 +5898,7 @@ internal object Island {
                 renderCurrentCard()
                 return
             }
+            val sceneTok = sceneBegin(AnimScene.NOTIF_MERGE, 260L) { settleNotifMergeScene() }
             val oldMerge = notifMergeAnim
             notifMergeAnim = null
             try { oldMerge?.cancel() } catch (_: Throwable) {}
@@ -5280,6 +5946,7 @@ internal object Island {
                         if (notifMergeAnim !== animation) return
                         notifMergeAnim = null
                         finishNotificationMergeAnimation()
+                        sceneEnd(AnimScene.NOTIF_MERGE, sceneTok)
                     }
                 })
                 notifMergeAnim = anim
@@ -5288,6 +5955,7 @@ internal object Island {
             } catch (t: Throwable) {
                 notifMergeAnim = null
                 animatingDeckSwitch = false
+                sceneEnd(AnimScene.NOTIF_MERGE, sceneTok)
                 try { refreshDeckGlassBlur(force = true) } catch (_: Throwable) {}
                 LockIslandHook.diag("notif: merge anim error ${t.message} -> fallback")
                 renderCurrentCard()
@@ -5346,11 +6014,13 @@ internal object Island {
                 renderCurrentCard()
                 return
             }
+            val sceneTok = sceneBegin(AnimScene.NOTIF_HIDE, 420L) { settleNotifHideScene() }
             val oldFront = capsule
             val oldFrontSlot = frontSlot
             val newFront = backCapsule
             val newFrontSlot = backSlot
             if (oldFront == null || oldFrontSlot == null || newFront == null || newFrontSlot == null) {
+                sceneEnd(AnimScene.NOTIF_HIDE, sceneTok)
                 renderCurrentCard()
                 return
             }
@@ -5427,6 +6097,7 @@ internal object Island {
                         if (notifHideAnim !== animation) return
                         notifHideAnim = null
                         finishNotificationHideToCard()
+                        sceneEnd(AnimScene.NOTIF_HIDE, sceneTok)
                     }
                 })
                 notifHideAnim = anim
@@ -5435,6 +6106,7 @@ internal object Island {
             } catch (t: Throwable) {
                 notifHideAnim = null
                 animatingDeckSwitch = false
+                sceneEnd(AnimScene.NOTIF_HIDE, sceneTok)
                 try { refreshDeckGlassBlur(force = true) } catch (_: Throwable) {}
                 LockIslandHook.diag("notif: hide error ${t.message} -> fallback render")
                 renderCurrentCard()
@@ -5728,11 +6400,15 @@ internal object Island {
                         swipingCard = true
                         cap.onPressEnd()
                         dispatchCancelToRoot(r, ev)
+                        try { interruptActiveScene("swipe-drag") } catch (_: Throwable) {}
                     } else if (dy < -touchSlop && Math.abs(dy) > Math.abs(dx) * 1.15f) {
                         pullingExpand = true
+                        // v1.7.2-test5 一进入上拉手势就停绘后景玻璃卡，避免拉伸/收拢缩放时双层胶囊叠加形成拖影
+                        try { hideBackLayerForExpand() } catch (_: Throwable) {}
                         refreshBracketVisibility()
                         cap.onPressEnd()
                         dispatchCancelToRoot(r, ev)
+                        try { interruptActiveScene("pull-expand") } catch (_: Throwable) {}
                     }
                 }
                 if (swipingCard) {
@@ -5853,6 +6529,7 @@ internal object Island {
 
         private fun animateExpandToNative() {
             val fromMusicKeyguard = Island.isInMusicKeyguardMode()
+            try { interruptActiveScene("expand") } catch (_: Throwable) {}
             expanded = true
             pullingExpand = false
             refreshBracketVisibility()
@@ -5863,17 +6540,47 @@ internal object Island {
             val r = root
             val host = capsuleHost
             if (host != null && r != null && r.visibility == View.VISIBLE) {
+                // v1.7.2-test4 收起缩小时隐藏后景玻璃卡片，避免双层胶囊重叠残留拖影
+                hideBackLayerForExpand()
+                // v1.7.2-test2 借用 ColorOS 17 胶囊收起动画：200ms 收拢到 80dp 宽度，再 300ms 淡出
+                cancelCapsulePhaseAnim()
+                val hostW = host.width
+                val hostH = host.height
+                if (!screenInteractive || hostW <= 0 || hostH <= 0) {
+                    if (expanded) {
+                        host.visibility = View.GONE
+                        r.visibility = View.GONE
+                    }
+                    settleCapsuleHostNow(host)
+                    restoreBackLayerAfterExpand()
+                    LockIslandHook.diag("capsule: shrink skip (not ready) interactive=$screenInteractive w=$hostW h=$hostH")
+                } else {
+                // v1.7.2-test9 收拢 200ms 的同时同步慢慢淡出到透明；结束后隐藏胶囊层（不再有单独的 300ms 淡出阶段）
+                val total = 200L
+                val sceneTok = sceneBegin(AnimScene.CAPSULE_PHASE, total) { settleCapsulePhaseScene() }
                 animatingCapsule = true
-                capsuleAnimDeadline = android.os.SystemClock.elapsedRealtime() + 150L + 160L
+                capsuleAnimDeadline = android.os.SystemClock.elapsedRealtime() + total + 160L
                 host.animate().cancel()
-                host.animate()
-                    .alpha(0f)
-                    .scaleX(1.06f)
-                    .scaleY(0.94f)
-                    .translationY(-dpf(16f))
-                    .setDuration(150L)
-                    .setInterpolator(easeInOut)
-                    .withEndAction {
+                val compactScale = (dpf(80f) / hostW).coerceIn(0.28f, 0.62f)
+                val startAlpha = host.alpha.coerceIn(0f, 1f).let { if (it <= 0.01f) 1f else it }
+                // HnMaterial 原生玻璃不跟随 View.alpha 淡出，收缩淡出开始前先真正解绑，结束/取消时再恢复
+                try { capsule?.suspendNativeEffectForShrink() } catch (_: Throwable) {}
+                LockIslandHook.diag("capsule: oppo shrink+fade 200 hostW=$hostW compact=${"%.2f".format(compactScale)}")
+                val anim = ValueAnimator.ofFloat(0f, 1f)
+                anim.duration = total
+                anim.addUpdateListener { va ->
+                    if (capsulePhaseAnim !== va) return@addUpdateListener
+                    val q = (va.animatedValue as? Float ?: 1f).coerceIn(0f, 1f)
+                    val e = oppoSeizeCurve.getInterpolation(q)
+                    host.scaleX = 1f + (compactScale - 1f) * e
+                    host.scaleY = 1f - 0.04f * e
+                    host.translationY = -dpf(8f) * e
+                    host.alpha = startAlpha * (1f - q).coerceIn(0f, 1f)
+                }
+                anim.addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (capsulePhaseAnim !== animation) return
+                        capsulePhaseAnim = null
                         animatingCapsule = false
                         capsuleAnimDeadline = 0L
                         if (expanded) {
@@ -5884,8 +6591,14 @@ internal object Island {
                         host.scaleX = 1f
                         host.scaleY = 1f
                         host.translationY = 0f
+                        restoreBackLayerAfterExpand()
+                        try { capsule?.resumeNativeEffectAfterShrink() } catch (_: Throwable) {}
+                        sceneEnd(AnimScene.CAPSULE_PHASE, sceneTok)
                     }
-                    .start()
+                })
+                capsulePhaseAnim = anim
+                anim.start()
+                }
             } else {
                 r?.visibility = View.GONE
                 host?.visibility = View.GONE
@@ -5941,36 +6654,69 @@ internal object Island {
             LockIslandHook.diag("anim: collapse -> island")
         }
 
+        /** v1.7.2-test2 借用 ColorOS 17 胶囊出现动画：200ms 由中间宽度过冲到目标宽+16dp，再 300ms 收束；不透明起步避免遮挡原组件 */
         private fun animateCapsuleIn(fromOffsetY: Float, durationMs: Long) {
             val r = root ?: return
             val host = capsuleHost ?: return
+            cancelCapsulePhaseAnim()
             r.visibility = View.VISIBLE
             host.visibility = View.VISIBLE
+            val sceneTok = sceneBegin(AnimScene.CAPSULE_PHASE, 500L) { settleCapsulePhaseScene() }
             resetDeckRestState()
+            val hostW = host.width
+            val hostH = host.height
+            // 软重启/熄屏恢复时窗口尚未完成布局或不可见，直接落到最终态，避免动画卡在透明/缩小中间态
+            if (!screenInteractive || hostW <= 0 || hostH <= 0) {
+                settleCapsuleHostNow(host)
+                sceneEnd(AnimScene.CAPSULE_PHASE, sceneTok)
+                LockIslandHook.diag("capsule: appear skip (not ready) interactive=$screenInteractive w=$hostW h=$hostH")
+                return
+            }
             animatingCapsule = true
-            capsuleAnimDeadline = android.os.SystemClock.elapsedRealtime() + durationMs + 160L
+            val total = 500L
+            capsuleAnimDeadline = android.os.SystemClock.elapsedRealtime() + total + 160L
             host.animate().cancel()
-            host.alpha = 0f
-            host.scaleX = 1.04f
-            host.scaleY = 0.92f
+            val compactScale = (dpf(80f) / hostW).coerceIn(0.28f, 0.62f)
+            val overshootScale = 1f + dpf(16f) / hostW
+            host.alpha = 1f
+            host.scaleX = compactScale
+            host.scaleY = 1f
             host.translationY = fromOffsetY
-            host.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .translationY(0f)
-                .setDuration(durationMs)
-                .setInterpolator(easeOut)
-                .withEndAction {
-                    animatingCapsule = false
-                    capsuleAnimDeadline = 0L
-                    // v1.3.71 结束只归位 host 自身，不再调用 resetDeckRestState 取消外壳余振或打断回弹
-                    host.alpha = 1f
-                    host.scaleX = 1f
+            val phase1 = 200f / total
+            LockIslandHook.diag("capsule: oppo appear 200+300 hostW=$hostW compact=${"%.2f".format(compactScale)} over=${"%.2f".format(overshootScale)}")
+            val anim = ValueAnimator.ofFloat(0f, 1f)
+            anim.duration = total
+            anim.addUpdateListener { va ->
+                if (capsulePhaseAnim !== va) return@addUpdateListener
+                val q = (va.animatedValue as? Float ?: 1f).coerceIn(0f, 1f)
+                if (q < phase1) {
+                    val t = q / phase1
+                    val e = oppoOpenCurve.getInterpolation(t)
+                    host.scaleX = compactScale + (overshootScale - compactScale) * e
                     host.scaleY = 1f
+                    host.alpha = 1f
+                    host.translationY = fromOffsetY * (1f - e)
+                } else {
+                    val t = (q - phase1) / (1f - phase1)
+                    val e = oppoOpenCurve.getInterpolation(t)
+                    host.scaleX = overshootScale + (1f - overshootScale) * e
+                    host.scaleY = 1f
+                    host.alpha = 1f
                     host.translationY = 0f
                 }
-                .start()
+            }
+            anim.addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (capsulePhaseAnim !== animation) return
+                    capsulePhaseAnim = null
+                    animatingCapsule = false
+                    capsuleAnimDeadline = 0L
+                    settleCapsuleHostNow(host)
+                    sceneEnd(AnimScene.CAPSULE_PHASE, sceneTok)
+                }
+            })
+            capsulePhaseAnim = anim
+            anim.start()
         }
 
         private fun updateClockAvoidanceState(suppress: Boolean, animate: Boolean) {
@@ -6024,8 +6770,26 @@ internal object Island {
                 // 模块此时 animate().cancel() 会直接打断系统动画，导致时间/日期停在半程缩放被裁切的中间态约 0.9s。
                 // 普通锁屏的紧凑缩放已在发起 enterNativeMusicKeyguard() 之前瞬时清零，这里只交给系统原生过渡。
                 // 音乐锁屏下主动切入 NUMBER(2) 折叠态：仅留音乐播放器卡，所有非音乐通知（睡眠/微信/外卖等）统一收进底部锁屏岛
-                root?.visibility = View.GONE
-                refreshDeckGlassBlur()
+                // v1.7.2-test25 若还有地图/通知等非音乐胶囊会常驻在媒体页底部，进入过渡期间保持胶囊可见，
+                // 120ms 后由 tick 的音乐锁屏分支重绘；不再先 GONE 再显示，避免下方常驻胶囊整块闪一下透明
+                val hasNonMusicCapsule = cards.any { it.tier != CardTier.MUSIC }
+                if (hasNonMusicCapsule) {
+                    root?.let { r ->
+                        r.animate().cancel()
+                        r.alpha = 1f
+                        r.translationY = 0f
+                        r.visibility = View.VISIBLE
+                    }
+                    capsuleHost?.let { ch ->
+                        ch.animate().cancel()
+                        ch.alpha = 1f
+                        ch.translationY = 0f
+                        ch.visibility = View.VISIBLE
+                    }
+                } else {
+                    root?.visibility = View.GONE
+                    refreshDeckGlassBlur()
+                }
                 Island.collapseStackForMusicKeyguard()
                 Island.resetStackAlgoDragProgress()
                 handler.postDelayed({
@@ -6107,7 +6871,7 @@ internal object Island {
                 lastSignature = ""
                 tick()
                 handler.postDelayed({ maybeRestoreClockIdle("exited-music") }, 260L)
-                if (root?.visibility == View.VISIBLE) {
+                if (root?.visibility == View.VISIBLE && !animatingLive && !liveMorphActive) {
                     animateCapsuleIn(fromOffsetY = -dpf(12f), durationMs = 240L)
                 }
             }
@@ -6219,6 +6983,10 @@ internal object Island {
                 cancelLiveMorphAnimator()
                 try { livePanel?.clearMorph() } catch (_: Throwable) {}
                 liveMorphActive = false
+                liveClosingMorph = false
+                liveCloseCapsuleRevealed = false
+                liveMorphOpening = false
+                liveOpenCapsuleKept = false
                 liveMorphM = 1f
                 val h = liveHolder
                 try { h?.animate()?.cancel() } catch (_: Throwable) {}
@@ -6237,15 +7005,46 @@ internal object Island {
             } catch (_: Throwable) {}
         }
 
+        private fun stopTickerLoops() {
+            tickLoopRunnable?.let { try { handler.removeCallbacks(it) } catch (_: Throwable) {} }
+            clockLoopRunnable?.let { try { handler.removeCallbacks(it) } catch (_: Throwable) {} }
+        }
+
+        private fun startTickerLoops(initialDelayMs: Long = 0L) {
+            stopTickerLoops()
+            if (!screenInteractive) return
+            val tr = tickLoopRunnable ?: return
+            if (initialDelayMs > 0L) handler.postDelayed(tr, initialDelayMs) else handler.post(tr)
+            clockLoopRunnable?.let { handler.post(it) }
+        }
+
         /** v1.3.0 内联大卡：熄屏仅隐藏卡片保留展开状态（不覆盖系统 AOD），亮屏回到锁屏继续展开并缩小原时钟 */
         private fun onScreenPowerChanged(on: Boolean) {
             val changed = screenInteractive != on
             screenInteractive = on
             if (!changed) return
             LockIslandHook.diag("live: screen ${if (on) "on" else "off"} open=$liveWindowOpen sticky=$liveStickyOpen bound=${livePanel?.currentBoundId()} state=${LockIslandHook.statusBarState}")
+            // v1.7.2 功耗优化：熄屏/AOD 停止主循环与时钟轮询，并暂停流光采集/录音声波重绘；亮屏由这里重新拉起
+            if (on) startTickerLoops(120L) else stopTickerLoops()
+            try { capsule?.setScreenActive(on) } catch (_: Throwable) {}
+            try { backCapsule?.setScreenActive(on) } catch (_: Throwable) {}
+            try { RecorderWaveView.setScreenOn(on) } catch (_: Throwable) {}
             if (!on) {
                 wakeNotifPriorityPending = false
                 screenOffWallMs = System.currentTimeMillis()
+                // v1.7.2-test10 熄屏先藏起后景胶囊并复位静止态，避免亮屏首帧以旧尺寸/透明度闪现
+                try {
+                    backCapsule?.let { b ->
+                        b.animate().cancel()
+                        b.translationX = 0f
+                        b.translationY = backRestTy()
+                        b.scaleX = backRestScale
+                        b.scaleY = backRestScale
+                        b.alpha = backRestAlpha
+                        b.visibility = View.GONE
+                    }
+                    backSlot?.root?.alpha = currentBackRestContentAlpha()
+                } catch (_: Throwable) {}
                 // v1.6.17 熄屏立即暂停封面黑胶自转，避免不可见动画继续逐帧重绘耗电；亮屏后由 tick 重新按播放状态恢复
                 pauseAllArtRotation()
                 if (liveWindowOpen) {
@@ -6266,6 +7065,13 @@ internal object Island {
             }
             liveLastScreenOnAt = SystemClock.elapsedRealtime()
             wakeScreenOnWallMs = System.currentTimeMillis()
+            // v1.7.2-test10 亮屏后等 tick 重新排版再把后景胶囊露出，期间只显示前胶囊
+            try {
+                if (!liveWindowOpen) {
+                    backCapsule?.animate()?.cancel()
+                    backCapsule?.visibility = View.GONE
+                }
+            } catch (_: Throwable) {}
             wakeArriveFiredForScreenOn = false
             // v1.3.36/1.3.38 亮屏时给普通通知 3 秒临时置顶优先级；展开大卡时也在底部胶囊区临时显示通知，不打断展开页
             wakeNotifPriorityPending = true
@@ -6274,9 +7080,6 @@ internal object Island {
             notifWakeSuppressUntil = SystemClock.elapsedRealtime() + freshNotifHoldMs + 200L
             lastSignature = ""
             lastLiveCapsuleSig = ""
-            handler.postDelayed({
-                if (screenInteractive && isKeyguardBaseLocked()) tickSafe()
-            }, 120L)
             if (liveWindowOpen && liveStickyOpen) {
                 try {
                     if (Island.isInMusicKeyguardMode()) Island.exitNativeMusicKeyguard()
@@ -6351,6 +7154,11 @@ internal object Island {
             if (liveWindowOpen) return false
             if (cards.isEmpty()) return false
             val card = cards.getOrNull(activeCardIndex.coerceIn(0, cards.size - 1)) ?: return false
+            return launchSingleAppNotificationCard(card)
+        }
+
+        /** v1.7.2-test10 单应用通知启动：锁屏走原生通知行点击/解锁认证后打开应用，可脱离底部 cards 列表单独调用 */
+        private fun launchSingleAppNotificationCard(card: IslandCard): Boolean {
             if (card.tier != CardTier.NORMAL || card.stackPkgs != null) return false
             if (card.clock != null || card.recorder != null) return false
             val sbn = card.notif?.sbn
@@ -6648,8 +7456,31 @@ internal object Island {
             if (liveWindowOpen) {
                 val overlayCur = cards.getOrNull(activeCardIndex.coerceIn(0, (cards.size - 1).coerceAtLeast(0)))
                 if (overlayCur?.tier == CardTier.NORMAL) {
-                    // v1.3.39 展开态底部通知胶囊（3 秒临时置顶或仅有当前服务时的常驻通知）均不触发切卡/展开
-                    LockIslandHook.diag("live: notification overlay capsule tap ignored priority=${notifPriorityUntil > SystemClock.elapsedRealtime()}")
+                    // v1.7.2-test10 展开其它实况卡时底部通知胶囊可点：单应用先收大卡再走原生点击/解锁认证打开应用；聚合先收大卡再展开原生通知栈
+                    if (ageNow in 0..560L || animatingLive || liveMorphActive) {
+                        LockIslandHook.diag("live: notification capsule tap ignored age=${ageNow}ms anim=$animatingLive morph=$liveMorphActive (morph guard)")
+                        return true
+                    }
+                    val single = overlayCur.stackPkgs == null && overlayCur.clock == null && overlayCur.recorder == null
+                    LockIslandHook.diag("live: notification capsule tap -> close live then ${if (single) "launch single app" else "expand native stack"} id=${overlayCur.id} stack=${overlayCur.stackPkgs?.size ?: 0}")
+                    val target = overlayCur
+                    closeLiveWindow {
+                        handler.postDelayed({
+                            try {
+                                if (single) {
+                                    val ok = launchSingleAppNotificationCard(target)
+                                    if (!ok) {
+                                        LockIslandHook.diag("live: single notification launch unavailable -> expand native stack")
+                                        animateExpandToNative()
+                                    }
+                                } else {
+                                    animateExpandToNative()
+                                }
+                            } catch (t: Throwable) {
+                                LockIslandHook.diag("live: notification capsule after-close action failed ${t.javaClass.simpleName}: ${t.message}")
+                            }
+                        }, 120L)
+                    }
                     return true
                 }
                 // v1.3.20 弹出形变期间(460ms)胶囊点击一律视为展开手势残留/误触，形变完成后才响应“其它服务”切换；
@@ -6915,6 +7746,7 @@ internal object Island {
                 }
                 override fun onFlashlightOff(card: IslandCard) {
                     LockIslandHook.diag("flashlight: power off tapped")
+                    try { livePanel?.stopFlashlightSos(restoreTorch = false) } catch (_: Throwable) {}
                     FlashlightSupport.turnOff()
                     lastSignature = ""
                     closeLiveWindow()
@@ -7463,6 +8295,7 @@ internal object Island {
                 holder.requestLayout()
             }
             liveCardW = cardW
+            liveCardSide = side
             liveCardTop = cardTop
             liveCardH = cardH
 
@@ -8227,6 +9060,9 @@ internal object Island {
 
         /** v1.3.11 形变期间隐藏独立的小胶囊：由卡片自身从胶囊矩形弹出/缩回，避免“卡片+小胶囊”两个元素分离 */
         private fun hideCapsuleForMorph() {
+            liveCloseCapsuleRevealed = false
+            liveRevealedCardId = null
+            liveCloseOtherFading = false
             try {
                 val r = root ?: return
                 r.animate().cancel()
@@ -8245,6 +9081,21 @@ internal object Island {
                 }
                 resetDeckRestState()
             } catch (_: Throwable) {}
+        }
+
+        /** v1.7.2-test28 收起起步：底部若还显示其它服务胶囊就保留并交给 applyLiveMorph 前段淡出，否则直接隐藏 */
+        private fun beginCapsuleHandlingForClose() {
+            val r = root
+            val host = capsuleHost
+            if (r != null && host != null && r.visibility == View.VISIBLE && host.visibility == View.VISIBLE && !liveCapsuleFiltered) {
+                liveCloseOtherFading = true
+                liveRevealedCardId = null
+                r.animate().cancel()
+                host.animate().cancel()
+            } else {
+                liveCloseOtherFading = false
+                hideCapsuleForMorph()
+            }
         }
 
         /** 形变终点与胶囊矩形完全重合后，直接显形真胶囊（不播缩放/淡入，避免视觉上突然冒出） */
@@ -8275,6 +9126,125 @@ internal object Island {
             } catch (_: Throwable) {}
         }
 
+        private fun smooth01(v: Float): Float {
+            val x = v.coerceIn(0f, 1f)
+            return x * x * (3f - 2f * x)
+        }
+
+        /** v1.7.2-test26 展开导航卡：真实胶囊不立即隐藏，留在卡片下方作为交叉淡入的底，直到卡片整体不透明 */
+        private fun keepCapsuleForOpenMorph() {
+            try {
+                val r = root ?: return
+                r.animate().cancel()
+                r.alpha = 1f
+                r.translationX = 0f
+                r.translationY = 0f
+                r.scaleX = 1f
+                r.scaleY = 1f
+                r.visibility = View.VISIBLE
+                animatingCapsule = false
+                capsuleAnimDeadline = 0L
+                capsuleHost?.let { ch ->
+                    ch.animate().cancel()
+                    ch.alpha = 1f
+                    ch.translationX = 0f
+                    ch.translationY = 0f
+                    ch.scaleX = 1f
+                    ch.scaleY = 1f
+                    ch.visibility = View.VISIBLE
+                }
+                (r.parent as? ViewGroup)?.let { h ->
+                    if (h.childCount > 0 && h.getChildAt(h.childCount - 1) !== r) r.bringToFront()
+                }
+                resetDeckRestState()
+            } catch (_: Throwable) {}
+        }
+
+        /**
+         * v1.7.2-test25 收起形变进入尾段（m<=0.55）时，提前把真实底部胶囊显示在卡片本体背后：
+         * 此后卡片玻璃/地图/内容继续随 m 一起淡出，但真实胶囊全程垫在下面，末段不再出现“透明胶囊”或“透明洞”。
+         */
+        private fun revealCapsuleDuringCloseMorph() {
+            if (liveCloseCapsuleRevealed) return
+            liveCloseCapsuleRevealed = true
+            liveCapsuleFiltered = false
+            lastLiveCapsuleSig = ""
+            lastSignature = ""
+            try {
+                val r = root ?: return
+                r.animate().cancel()
+                r.alpha = 1f
+                r.translationX = 0f
+                r.translationY = 0f
+                r.scaleX = 1f
+                r.scaleY = 1f
+                r.visibility = View.VISIBLE
+                capsuleHost?.let { ch ->
+                    ch.animate().cancel()
+                    ch.alpha = 1f
+                    ch.translationY = 0f
+                    ch.scaleX = 1f
+                    ch.scaleY = 1f
+                    ch.visibility = View.VISIBLE
+                }
+                (r.parent as? ViewGroup)?.let { h ->
+                    if (h.childCount > 0 && h.getChildAt(h.childCount - 1) !== r) r.bringToFront()
+                }
+                // v1.7.2-test27 取消可能残留在胶囊外壳上的出现/收起/按压动画并复位外壳与背板，
+                // 避免尾段显形后再被旧动画改 scale/translation 或重新挂载玻璃层造成闪一下
+                cancelCapsulePhaseAnim()
+                val oldHostWAnim = capsuleHostWidthAnim
+                capsuleHostWidthAnim = null
+                try { oldHostWAnim?.cancel() } catch (_: Throwable) {}
+                capsule?.let { c ->
+                    c.animate().cancel()
+                    c.translationX = 0f
+                    c.translationY = 0f
+                    c.rotation = 0f
+                    c.scaleX = 1f
+                    c.scaleY = 1f
+                    c.alpha = 1f
+                    c.setPullHighlight(0f)
+                    c.onPressEnd()
+                }
+                capsuleContent?.let { c ->
+                    c.animate().cancel()
+                    c.alpha = 1f
+                    c.translationX = 0f
+                }
+                resetDeckRestState()
+                // v1.7.2-test27 所有收起路径（点击收回/下滑跟手收回）都在这里统一恢复完整卡片池并直接渲染，
+                // 不再调用 tickSafe()：tick 会在收起尾段触发切卡/背板重建/玻璃重挂，造成“胶囊消失再播一次动画”的闪动。
+                val targetId = liveClosedCardId
+                    ?: livePanel?.currentBoundId()
+                    ?: liveStickyCard?.id
+                    ?: liveCards.getOrNull(liveIndex)?.id
+                    ?: cards.getOrNull(activeCardIndex)?.id
+                val pool = when {
+                    targetId != null && liveCards.any { it.id == targetId } -> liveCards
+                    targetId != null && cards.any { it.id == targetId } -> cards
+                    liveCards.isNotEmpty() -> liveCards
+                    else -> cards
+                }
+                if (pool.isNotEmpty()) {
+                    cards = pool
+                    val idx = if (targetId != null) pool.indexOfFirst { it.id == targetId } else -1
+                    activeCardIndex = if (idx >= 0) idx else liveIndex.coerceIn(0, pool.size - 1)
+                    pinnedCardId = pool[activeCardIndex].id
+                    liveClosedCardId = pinnedCardId
+                } else if (targetId != null) {
+                    pinnedCardId = targetId
+                    liveClosedCardId = targetId
+                }
+                liveCapsuleFiltered = false
+                lastLiveCapsuleSig = ""
+                lastSignature = ""
+                try { renderCurrentCard() } catch (_: Throwable) {}
+                liveRevealedCardId = pinnedCardId
+                LockIslandHook.diag("live: capsule revealed during close morph card=${liveClosedCardId ?: "?"}")
+            } catch (_: Throwable) {}
+        }
+
         private fun cancelLiveMorphAnimator() {
             try { liveMorphAnimator?.cancel() } catch (_: Throwable) {}
             liveMorphAnimator = null
@@ -8290,11 +9260,41 @@ internal object Island {
             if (!liveCapsuleRectValid || liveCardW <= 1 || liveCardH <= 1) return
             val m = mRaw.coerceIn(-0.02f, 1.06f)
             liveMorphM = m
+            if ((liveClosingMorph || livePullingDown) && !liveCloseCapsuleRevealed && liveCloseOtherFading) {
+                // m 1 -> 0.74 期间把原先露在卡片下方的其它服务胶囊 alpha 平滑降到 0，避免收起第一帧突然消失
+                val t = ((m - 0.74f) / 0.22f).coerceIn(0f, 1f)
+                val a = smooth01(t)
+                try {
+                    root?.alpha = a
+                    capsuleHost?.alpha = a
+                } catch (_: Throwable) {}
+                if (m <= 0.741f) {
+                    try {
+                        root?.visibility = View.GONE
+                        capsuleHost?.visibility = View.GONE
+                        root?.alpha = 1f
+                        capsuleHost?.alpha = 1f
+                    } catch (_: Throwable) {}
+                    liveCloseOtherFading = false
+                }
+            }
+            if ((liveClosingMorph || livePullingDown) && !liveCloseCapsuleRevealed && m <= liveCloseRevealM) {
+                liveCloseOtherFading = false
+                revealCapsuleDuringCloseMorph()
+            }
+            if (liveMorphOpening && liveOpenCapsuleKept && m >= liveOpenCardRevealM) {
+                liveOpenCapsuleKept = false
+                try {
+                    root?.visibility = View.GONE
+                    capsuleHost?.visibility = View.GONE
+                } catch (_: Throwable) {}
+                LockIslandHook.diag("live: capsule hidden after open morph threshold m=${"%.2f".format(m)}")
+            }
             val pLoc = IntArray(2)
             panel.getLocationOnScreen(pLoc)
             val cw = liveCardW.toFloat()
             val ch = liveCardH.toFloat()
-            val baseCx = pLoc[0] + dpf(14f) + cw / 2f
+            val baseCx = pLoc[0] + liveCardSide + cw / 2f
             val baseCy = pLoc[1] + liveCardTop + ch / 2f
             val endSx = (liveCapsuleW / cw).coerceIn(0.04f, 1f)
             val endSy = (liveCapsuleH / ch).coerceIn(0.03f, 1f)
@@ -8309,7 +9309,29 @@ internal object Island {
             val posK = (1f - m).coerceAtLeast(0f)
             holder.translationX = (liveCapsuleCx - baseCx) * posK
             holder.translationY = (liveCapsuleCy - baseCy) * posK
-            holder.alpha = 1f
+            // 尾段真实胶囊已在背后显形：卡片本体按 m 平滑淡出，不再用卡片玻璃充当胶囊；
+            // 展开导航卡时反过来：真实胶囊垫底，卡片整体按 m 从 0 平滑淡入
+            val closeFade = smooth01(m / liveCloseRevealM)
+            val openFade = smooth01(m / liveOpenCardRevealM)
+            holder.alpha = when {
+                liveCloseCapsuleRevealed -> closeFade
+                liveMorphOpening && liveOpenCapsuleKept -> openFade
+                else -> 1f
+            }
+            // v1.7.2-test28 卡片与真实胶囊做互补 alpha 交叉淡化：
+            // 收起时真胶囊从 0 随卡片 1->0 渐显到 1（不再在 m=0.55 突然以 alpha=1 冒出来刺一眼）；
+            // 展开时真胶囊随卡片 0->1 渐隐到 0（不再在 m=0.42 突然 GONE 消失）。
+            val crossA = when {
+                liveCloseCapsuleRevealed -> 1f - closeFade
+                liveMorphOpening && liveOpenCapsuleKept -> 1f - openFade
+                else -> -1f
+            }
+            if (crossA >= 0f) {
+                try {
+                    root?.alpha = crossA
+                    capsuleHost?.alpha = crossA
+                } catch (_: Throwable) {}
+            }
             // 屏幕空间圆角：胶囊端半径(capH/2) ↔ 大卡 28dp；除以当前缩放换算成局部椭圆圆角，非等比缩放后仍是正圆角
             val capRadius = liveCapsuleH / 2f
             val mm = m.coerceAtLeast(0f)
@@ -8317,13 +9339,48 @@ internal object Island {
             val t = ((m - 0.16f) / 0.58f).coerceIn(0f, 1f)
             val contentA = t * t * (3f - 2f * t)
             try { livePanel?.setMorph(sx, sy, rScreen, contentA) } catch (_: Throwable) {}
+            // v1.7.2-test24 地图卡跟手形变：地图独立子表面不能靠 View alpha 收尾，按同一进度把地图图层平滑淡出，
+            // 避免下滑/收回途中出现“地图色胶囊”，最后再闪切成普通玻璃胶囊
+            val boundCard = livePanel?.currentBoundId()?.let { id ->
+                liveCards.firstOrNull { it.id == id } ?: cards.firstOrNull { it.id == id }
+            }
+            if (naviLivePkg(boundCard) != null) {
+                // v1.7.2-test26 地图图层不再提前淡出：收起时保持不透明直到真实胶囊显形，再随卡片 alpha 一起淡出；
+                // 展开时与卡片 alpha 同步淡入，真实胶囊在下方垫底，不会出现胶囊大小的透明洞
+                // v1.7.2-test27 同时把 SurfaceView 宿主层 + SurfacePackage 子层圆角同步为当前屏幕空间圆角 rScreen，
+                // 地图随卡片非等比缩小也保持正圆角，不再从磨砂卡片圆角外露出绿色方角
+                val mapA = when {
+                    liveCloseCapsuleRevealed -> closeFade
+                    liveMorphOpening && liveOpenCapsuleKept -> openFade
+                    else -> 1f
+                }
+                val mapOk = try { immersiveNavi?.setMapMorph(mapA, rScreen) == true } catch (_: Throwable) { false }
+                // 展开交叉淡入的胶囊垫底阶段不用纯色地图遮罩，避免胶囊→纯色遮罩的色块闪变；到阈值后才回退遮罩；
+                // 只有地图图层圆角/透明度同步失败时才回退纯色遮罩
+                val coverPhase = !(liveMorphOpening && liveOpenCapsuleKept && m < liveOpenCardRevealM)
+                try { livePanel?.showMapCover(coverPhase && !mapOk) } catch (_: Throwable) {}
+            }
             liveMorphActive = true
         }
 
         /** 结束形变视觉状态：恢复卡片默认裁剪/内容透明度/变换 */
         private fun finishLiveMorphVisual() {
             try { livePanel?.clearMorph() } catch (_: Throwable) {}
-            try { immersiveNavi?.setMapHidden(false) } catch (_: Throwable) {}
+            try {
+                if (liveWindowOpen) {
+                    val boundCard = livePanel?.currentBoundId()?.let { id ->
+                        liveCards.firstOrNull { it.id == id } ?: cards.firstOrNull { it.id == id }
+                    }
+                    if (naviLivePkg(boundCard) != null) {
+                        immersiveNavi?.setMapHidden(false)
+                        livePanel?.showMapCover(false)
+                    }
+                } else {
+                    // 卡片已收起/停靠：保持地图图层透明，等下次展开再随形变淡入，避免停靠/切换瞬间闪出地图
+                    immersiveNavi?.setMapHidden(true)
+                }
+            } catch (_: Throwable) {}
+            try { immersiveNavi?.resetMapMorphCorner() } catch (_: Throwable) {}
             val holder = liveHolder
             if (holder != null) {
                 holder.animate().cancel()
@@ -8335,6 +9392,25 @@ internal object Island {
             }
             liveMorphActive = false
             liveMorphM = 1f
+            liveMorphOpening = false
+            liveOpenCapsuleKept = false
+            liveCloseCapsuleRevealed = false
+            liveRevealedCardId = null
+            liveCloseOtherFading = false
+            try {
+                root?.let { r ->
+                    if (r.visibility == View.VISIBLE) r.alpha = 1f
+                }
+                capsuleHost?.let { ch ->
+                    ch.alpha = 1f
+                    if (ch.visibility == View.VISIBLE) {
+                        ch.translationX = 0f
+                        ch.translationY = 0f
+                        ch.scaleX = 1f
+                        ch.scaleY = 1f
+                    }
+                }
+            } catch (_: Throwable) {}
         }
 
         private fun animateLiveMorphTo(
@@ -8570,8 +9646,22 @@ internal object Island {
                     setPageSystemClockHidden(true)
                 }
             }, 340L)
-            // v1.3.11 一体化弹出：隐藏独立小胶囊，卡片本体从胶囊矩形/胶囊圆角/无内容开始弹成大卡
-            hideCapsuleForMorph()
+            // v1.3.11 一体化弹出：卡片本体从胶囊矩形/胶囊圆角/无内容开始弹成大卡
+            liveClosingMorph = false
+            liveCloseCapsuleRevealed = false
+            liveClosedCardId = null
+            liveRevealedCardId = null
+            liveCloseOtherFading = false
+            liveMorphOpening = true
+            val isNavOpenForMorph = naviLivePkg(card) != null
+            if (isNavOpenForMorph) {
+                // v1.7.2-test26 导航卡展开：真实胶囊先留在卡片下方垫底，卡片整体 alpha 0→1 交叉淡入，到阈值再隐藏胶囊
+                liveOpenCapsuleKept = true
+                keepCapsuleForOpenMorph()
+            } else {
+                liveOpenCapsuleKept = false
+                hideCapsuleForMorph()
+            }
             liveMorphActive = true
             liveMorphM = 0f
             applyLiveMorph(0f)
@@ -8596,6 +9686,14 @@ internal object Island {
                     r.animate().cancel()
                     r.alpha = 1f
                     r.translationY = 0f
+                    // v1.7.2-test29 展开交叉淡化会把 capsuleHost.alpha 一起降到 0；展开结束后其它服务胶囊重新显示时必须把 host alpha 复位，
+                    // 否则会只看到很浅/几乎透明的胶囊（test28 回归）
+                    host?.animate()?.cancel()
+                    host?.alpha = 1f
+                    host?.translationY = 0f
+                    host?.translationX = 0f
+                    host?.scaleX = 1f
+                    host?.scaleY = 1f
                     if (others.isEmpty()) {
                         liveCapsuleFiltered = true
                         lastLiveCapsuleSig = ""
@@ -8636,6 +9734,17 @@ internal object Island {
         /** 收起大卡回到胶囊；auto=true 表示当前实况已结束（tick 自动收起）；onClosed 在形变与真胶囊交接完成后回调 */
         private fun closeLiveWindow(auto: Boolean = false, onClosed: (() -> Unit)? = null) {
             if (!liveWindowOpen && !animatingLive) { onClosed?.invoke(); return }
+            // v1.7.2-test27 下滑跟手已提前显形真胶囊时，continue 沿用该状态：
+            // 注意 ACTION_UP 分支在调用 closeLiveWindow 前已把 livePullingDown 置 false，
+            // 旧条件 livePullingDown && liveCloseCapsuleRevealed 永远为 false，导致这里又把真胶囊隐藏并在尾段重新显形一次（闪一下的根因）
+            val carriedReveal = liveCloseCapsuleRevealed
+            val closingId = livePanel?.currentBoundId() ?: liveStickyCard?.id ?: liveClosedCardId
+            liveClosedCardId = closingId
+            liveClosingMorph = false
+            liveCloseCapsuleRevealed = carriedReveal
+            liveMorphOpening = false
+            liveOpenCapsuleKept = false
+            try { livePanel?.stopFlashlightSos(restoreTorch = true) } catch (_: Throwable) {}
             val wasOpen = liveWindowOpen
             val startM = if (liveMorphActive && liveMorphM > 0.02f) liveMorphM.coerceIn(0.02f, 1f) else 1f
             restoreKeyguardWidgetsForLive(animate = true)
@@ -8661,14 +9770,8 @@ internal object Island {
             try { liveDownEvent?.recycle() } catch (_: Throwable) {}
             liveDownEvent = null
             cancelLiveMorphAnimator()
-            // 收起形变期间同样先隐藏地图子表面 alpha（原生玻璃露出，与其它卡片收缩一致）；不可控时回退旧遮罩
-            val boundCardPre = livePanel?.currentBoundId()?.let { id -> liveCards.firstOrNull { it.id == id } ?: cards.firstOrNull { it.id == id } }
-            if (naviLivePkg(boundCardPre) != null) {
-                val mapHidden = try { immersiveNavi?.setMapHidden(true) == true } catch (_: Throwable) { false }
-                if (!mapHidden) {
-                    try { livePanel?.showMapCover(true) } catch (_: Throwable) {}
-                }
-            }
+            // v1.7.2-test24 不再在收起开始时瞬间把地图 alpha 拍成 0：交给下方 applyLiveMorph 按形变进度平滑淡出，
+            // 无论点按收回还是下滑收回，地图都随卡片收拢同步消失，不会先露出地图色胶囊再闪切
             restoreNativeMusicPage(animate = true)
             if (liveEnteringMusicOnClose && clockCompactApplied) {
                 // v1.3.23 切回系统媒体页的关键：必须在发起 enterNativeMusicKeyguard() 之前，把普通锁屏时钟的紧凑缩放
@@ -8687,6 +9790,10 @@ internal object Island {
             val finishRest = {
                 liveCapsuleFiltered = false
                 restoreLivePrevPinned()
+                // v1.7.2-test27 收起后底部胶囊固定回到正在收起的这张卡片，避免 finishRest 恢复旧 pinned 时切到别的卡导致尾段再换卡闪动
+                if (liveClosedCardId != null) {
+                    pinnedCardId = liveClosedCardId
+                }
                 if (wasOpen && isNormalKeyguardLocked() && cachedCfg.enabled && !Island.isInMusicKeyguardMode()) {
                     shouldHideStack = cachedCfg.hideOriginal
                     if (shouldHideStack && stack.visibility == View.VISIBLE && !animatingCollapse) {
@@ -8705,10 +9812,15 @@ internal object Island {
             val finish = {
                 cancelLiveMorphAnimator()
                 animatingLive = false
+                val revealed = liveCloseCapsuleRevealed
                 try { holder?.animate()?.cancel() } catch (_: Throwable) {}
+                // 收尾阶段先确保地图图层为透明：紧接着真胶囊显形/卡片淡出/停靠时不会再闪出一帧地图
+                val mapHiddenOk = try { immersiveNavi?.setMapHidden(true) == true } catch (_: Throwable) { false }
+                if (mapHiddenOk) {
+                    try { livePanel?.showMapCover(false) } catch (_: Throwable) {}
+                }
                 if (liveCapsuleHidden) {
                     disposeNaviPreload("capsule-hidden")
-                    try { livePanel?.showMapCover(false) } catch (_: Throwable) {}
                     liveRoot?.visibility = View.GONE
                     finishLiveMorphVisual()
                     root?.visibility = View.GONE
@@ -8729,24 +9841,37 @@ internal object Island {
                         }
                         resetCapsuleAnimProps()
                         lastLiveCapsuleSig = ""
-                        holder!!.alpha = 1f
-                        holder.animate().cancel()
-                        holder.animate()
-                            .alpha(0f)
-                            .setDuration(100L)
-                            .withEndAction {
+                        if (revealed) {
+                            // v1.7.2-test25 尾段真实胶囊已提前显形，卡片本体已随 m 淡出到 0：
+                            // 收尾直接撤掉形变容器，不再重置 alpha 重新叠化 100ms（避免透明卡片玻璃盖住胶囊闪一下）
+                            holder!!.alpha = 0f
+                            if (keepPreload) {
+                                parkHolderOffscreen("close")
                                 finishLiveMorphVisual()
-                                try { livePanel?.showMapCover(false) } catch (_: Throwable) {}
-                                if (keepPreload) {
-                                    parkHolderOffscreen("close")
-                                } else {
-                                    liveRoot?.visibility = View.GONE
-                                }
+                            } else {
+                                finishLiveMorphVisual()
+                                liveRoot?.visibility = View.GONE
                             }
-                            .start()
+                        } else {
+                            holder!!.alpha = 1f
+                            holder.animate().cancel()
+                            holder.animate()
+                                .alpha(0f)
+                                .setDuration(100L)
+                                .withEndAction {
+                                    if (keepPreload) {
+                                        // v1.7.2-test24 先把容器布局到屏幕外，再清理形变裁剪/内容透明度，避免停靠前回到原位闪一帧
+                                        parkHolderOffscreen("close")
+                                        finishLiveMorphVisual()
+                                    } else {
+                                        finishLiveMorphVisual()
+                                        liveRoot?.visibility = View.GONE
+                                    }
+                                }
+                                .start()
+                        }
                     } else {
                         finishLiveMorphVisual()
-                        try { livePanel?.showMapCover(false) } catch (_: Throwable) {}
                         if (keepPreload) {
                             parkHolderOffscreen("close")
                         } else {
@@ -8755,6 +9880,11 @@ internal object Island {
                         finishRest()
                     }
                 }
+                liveClosingMorph = false
+                liveCloseCapsuleRevealed = false
+                liveMorphOpening = false
+                liveOpenCapsuleKept = false
+                liveClosedCardId = null
             }
             val canMorph = holder != null && liveCapsuleRectValid && liveCardW > 1 && liveCardH > 1
             if (!canMorph) {
@@ -8762,7 +9892,8 @@ internal object Island {
                 return
             }
             animatingLive = true
-            hideCapsuleForMorph()
+            liveClosingMorph = true
+            if (!liveCloseCapsuleRevealed) beginCapsuleHandlingForClose()
             liveMorphActive = true
             liveMorphM = startM
             val dur = (140L + 210L * startM).toLong()
@@ -8829,9 +9960,27 @@ internal object Island {
                 r.alpha = 1f
                 r.translationY = 0f
                 r.visibility = View.VISIBLE
-                capsuleHost?.visibility = View.VISIBLE
-            } else if (!animatingCapsule && capsuleHost?.visibility != View.VISIBLE) {
-                capsuleHost?.visibility = View.VISIBLE
+                capsuleHost?.let { ch ->
+                    ch.animate().cancel()
+                    ch.alpha = 1f
+                    ch.translationX = 0f
+                    ch.translationY = 0f
+                    ch.scaleX = 1f
+                    ch.scaleY = 1f
+                    ch.visibility = View.VISIBLE
+                }
+            } else if (!animatingCapsule) {
+                capsuleHost?.let { ch ->
+                    if (ch.visibility != View.VISIBLE) ch.visibility = View.VISIBLE
+                    if (Math.abs(ch.alpha - 1f) > 0.01f) {
+                        ch.animate().cancel()
+                        ch.alpha = 1f
+                        ch.translationX = 0f
+                        ch.translationY = 0f
+                        ch.scaleX = 1f
+                        ch.scaleY = 1f
+                    }
+                }
             }
             (r.parent as? ViewGroup)?.let { h ->
                 if (h.childCount > 0 && h.getChildAt(h.childCount - 1) !== r) r.bringToFront()
@@ -8841,7 +9990,12 @@ internal object Island {
                 if (cur != null) {
                     val csig = buildString {
                         append("open-other:").append(activeCardIndex).append('/').append(cards.size).append('|')
-                        append(cur.id).append('|').append(cur.title).append('|').append(cur.subtitle).append('|').append(cur.playing)
+                        append(cur.id).append('|').append(cur.title).append('|')
+                        // v1.7.2-test10 秒表/倒计时/录音/手电筒等动态文本由 clockTick 原地刷新，不进入底部胶囊签名，
+                        // 避免每轮 tick 都触发 renderCurrentCard + 文字交叉淡化/重建，导致秒表数字跳动闪烁
+                        val dynamicText = isClockCard(cur) || isFlashlightCard(cur) || cur.clock != null || cur.recorder != null
+                        if (!dynamicText) append(cur.subtitle)
+                        append('|').append(cur.playing)
                     }
                     if (csig != lastLiveCapsuleSig) {
                         lastLiveCapsuleSig = csig
@@ -8923,6 +10077,7 @@ internal object Island {
 
         /** 立即清理实况大卡状态（解锁/进入音乐锁屏时调用，不走动画） */
         private fun dismissLiveWindowState() {
+            try { livePanel?.stopFlashlightSos(restoreTorch = true) } catch (_: Throwable) {}
             restoreKeyguardWidgetsForLive(animate = false)
             clockHandoffPending = false
             clockNaturalRestoreUntil = 0L
@@ -8971,7 +10126,15 @@ internal object Island {
             }
             try { livePanel?.clearMorph() } catch (_: Throwable) {}
             liveMorphActive = false
+            liveClosingMorph = false
+            liveCloseCapsuleRevealed = false
+            liveMorphOpening = false
+            liveOpenCapsuleKept = false
+            liveClosedCardId = null
+            liveRevealedCardId = null
+            liveCloseOtherFading = false
             liveMorphM = 1f
+            try { immersiveNavi?.resetMapMorphCorner() } catch (_: Throwable) {}
             disposeNaviPreload("dismiss")
             livePreloadParked = false
             liveRoot?.visibility = View.GONE
@@ -9050,13 +10213,35 @@ internal object Island {
         private fun springLiveCardBack() {
             val holder = liveHolder ?: return
             if (liveMorphActive) {
-                // 下滑未达阈值：卡片从当前形变进度弹回完整大卡，期间仍不显示独立小胶囊
-                hideCapsuleForMorph()
+                // 下滑未达阈值：卡片从当前形变进度弹回完整大卡；
+                // v1.7.2-test26 若真胶囊已在背后显形，回弹全程继续垫在下面随卡片 alpha 回升，弹回完成后再收起胶囊并恢复“其它服务”胶囊池
+                val keepReveal = liveCloseCapsuleRevealed
+                val hadOtherFade = liveCloseOtherFading
+                liveCloseOtherFading = false
+                if (!keepReveal && !hadOtherFade) {
+                    hideCapsuleForMorph()
+                } else if (!keepReveal && hadOtherFade) {
+                    // 下滑未达阈值回弹：把收起起步阶段淡出的其它服务胶囊恢复回来
+                    try {
+                        root?.alpha = 1f
+                        capsuleHost?.alpha = 1f
+                        root?.visibility = View.VISIBLE
+                        capsuleHost?.visibility = View.VISIBLE
+                    } catch (_: Throwable) {}
+                }
                 animatingLive = true
                 animateLiveMorphTo(1f, 280L, OvershootInterpolator(0.55f)) {
                     liveMorphM = 1f
                     applyLiveMorph(1f)
                     finishLiveMorphVisual()
+                    if (keepReveal) {
+                        liveCapsuleFiltered = true
+                        lastLiveCapsuleSig = ""
+                        try {
+                            root?.visibility = View.GONE
+                            capsuleHost?.visibility = View.GONE
+                        } catch (_: Throwable) {}
+                    }
                     animatingLive = false
                     lastSignature = ""
                     lastLiveCapsuleSig = ""
@@ -9437,8 +10622,9 @@ internal object Island {
                     return true
                 }
                 if (livePullingDown) {
-                    // v1.3.11 实时跟手：卡片中心跟随手指位移，尺寸/圆角/内容同步向底部胶囊矩形收拢；全程不出现独立小胶囊
-                    hideCapsuleForMorph()
+                    // v1.3.11 实时跟手：卡片中心跟随手指位移，尺寸/圆角/内容同步向底部胶囊矩形收拢
+                    // v1.7.2-test26 真胶囊已在背后显形后不再重复隐藏，由 applyLiveMorph 同步淡出卡片
+                    if (!liveCloseCapsuleRevealed && !liveCloseOtherFading) beginCapsuleHandlingForClose()
                     val valid = liveCapsuleRectValid && liveCardW > 1 && liveCardH > 1
                     if (valid) {
                         val panel = panelRoot()
@@ -9525,7 +10711,14 @@ internal object Island {
             liveSysAnchorRest = Float.NaN
             cancelLiveMorphAnimator()
             liveMorphActive = false
+            liveClosingMorph = false
+            liveCloseCapsuleRevealed = false
+            liveMorphOpening = false
+            liveOpenCapsuleKept = false
+            liveClosedCardId = null
+            liveRevealedCardId = null
             liveMorphM = 1f
+            try { immersiveNavi?.resetMapMorphCorner() } catch (_: Throwable) {}
             try { liveDownEvent?.recycle() } catch (_: Throwable) {}
             liveDownEvent = null
             lastLiveCapsuleSig = ""
@@ -9675,30 +10868,35 @@ internal object Island {
                     Island.triggerAreaRefreshForFingerprintToggle()
                 }
             }, 600L)
-            // v1.6.17 自适应 tick：亮屏 400ms；熄屏/AOD 时降频到 2s（仅做兜底同步，tick 内部直接跳过重活）
-            handler.post(object : Runnable {
+            // v1.7.2 自适应 tick：锁屏亮屏 400ms；熄屏/AOD 完全停止（ACTION_SCREEN_ON 广播立即拉起）；
+            // 解锁后模块界面不可见，降频到 1.5s（有待解锁导航跳转时保持 400ms），避免日常使用时持续唤醒
+            tickLoopRunnable = object : Runnable {
                 override fun run() {
                     try { tick() } catch (t: Throwable) {
                         LockIslandHook.diag("tick failed: ${t.javaClass.name}: ${t.message}")
                     }
-                    handler.postDelayed(this, if (screenInteractive) 400L else 2000L)
+                    if (!screenInteractive) return
+                    val delay = if (!lastBaseLocked && pendingNavLaunchPkg == null) 1500L else 400L
+                    handler.postDelayed(this, delay)
                 }
-            })
-            // v1.3.25 秒表/倒计时 50ms 原地刷新（无时钟卡片降频到 250ms；熄屏/AOD 降频到 2s 且不刷新 UI）
-            handler.post(object : Runnable {
+            }
+            // v1.3.25 秒表/倒计时 50ms 原地刷新（无时钟卡片 250ms；解锁态 1s；熄屏/AOD 停止轮询）
+            clockLoopRunnable = object : Runnable {
                 override fun run() {
                     var active = false
-                    if (screenInteractive) {
+                    if (screenInteractive && lastBaseLocked) {
                         try { active = clockTick() } catch (_: Throwable) {}
                     }
+                    if (!screenInteractive) return
                     val delay = when {
-                        !screenInteractive -> 2000L
+                        !lastBaseLocked -> 1000L
                         active -> 50L
                         else -> 250L
                     }
                     handler.postDelayed(this, delay)
                 }
-            })
+            }
+            startTickerLoops(0L)
             // v1.3.88 手电筒状态/亮度监听（独立胶囊与展开滑杆共用）
             try {
                 FlashlightSupport.start(ctx)
@@ -9805,6 +11003,7 @@ internal object Island {
                 holder.requestLayout()
             }
             liveCardW = cardW
+            liveCardSide = side
             liveCardTop = cardTop
             liveCardH = cardH
             try { holder.animate().cancel() } catch (_: Throwable) {}
@@ -10524,18 +11723,19 @@ internal object Island {
             }
         }
 
-        private fun bindClockGlyph(slot: CardSlotViews, card: IslandCard) {
+        private fun bindClockGlyph(slot: CardSlotViews, card: IslandCard, updateAccent: Boolean) {
             val countDown = card.clock?.countDown == true || card.title.contains("倒计时")
             slot.art.alpha = 1f
             slot.art.setImageDrawable(ClockGlyphDrawable(countDown, clockPrimaryColor()))
             slot.art.scaleType = ImageView.ScaleType.FIT_CENTER
             slot.art.visibility = View.VISIBLE
             slot.artRing.visibility = View.GONE
-            capsule?.setAccentColor(Color.WHITE)
+            // v1.7.2-test23：共享胶囊壳的强调色只允许前景卡写入，后景预览绑定不得覆盖前景媒体封面的取色
+            if (updateAccent) capsule?.setAccentColor(Color.WHITE)
         }
 
         /** v1.3.63 录音卡图标：直接绑定系统录音机当前应用图标，图标随系统录音应用保持同步 */
-        private fun bindRecorderGlyph(slot: CardSlotViews, card: IslandCard) {
+        private fun bindRecorderGlyph(slot: CardSlotViews, card: IslandCard, updateAccent: Boolean) {
             val paused = card.recorder?.paused == true
             val icon = RecorderSupport.loadAppIcon(ctx)
             if (icon != null) {
@@ -10549,13 +11749,13 @@ internal object Island {
             slot.art.visibility = View.VISIBLE
             slot.art.alpha = if (paused) 0.82f else 1f
             slot.artRing.visibility = View.GONE
-            capsule?.setAccentColor(Color.rgb(255, 86, 72))
+            if (updateAccent) capsule?.setAccentColor(Color.rgb(255, 86, 72))
         }
 
         /** v1.3.88 手电筒卡图标：白底圆形徽章 + 琥珀色手电筒矢量图标 */
-        private fun bindFlashlightGlyph(slot: CardSlotViews, card: IslandCard) {
+        private fun bindFlashlightGlyph(slot: CardSlotViews, card: IslandCard, updateAccent: Boolean) {
             // v1.6.15 胶囊图标改用 SystemUI 自带手电筒矢量图标，与系统锁屏/胶囊手电筒样式一致
-            val sysFlash = FlashlightSupport.loadSystemFlashlightIcon(ctx, Color.WHITE)
+            val sysFlash = FlashlightSupport.loadSystemFlashlightIcon(ctx, Color.rgb(243, 178, 52))
             if (sysFlash != null) {
                 slot.art.setImageDrawable(sysFlash)
                 slot.art.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -10568,11 +11768,11 @@ internal object Island {
             slot.art.visibility = View.VISIBLE
             slot.art.alpha = 1f
             slot.artRing.visibility = View.GONE
-            capsule?.setAccentColor(Color.rgb(246, 186, 62))
+            if (updateAccent) capsule?.setAccentColor(Color.rgb(246, 186, 62))
         }
 
         /** v1.4.0 情景模式/免打扰卡图标：按当前情景（睡眠/工作/个人/自定义/阅读等）读取通知自带图标与对应配色 */
-        private fun bindDndGlyph(slot: CardSlotViews, card: IslandCard) {
+        private fun bindDndGlyph(slot: CardSlotViews, card: IslandCard, updateAccent: Boolean) {
             val scenario = card.title.trim().ifEmpty { "免打扰" }
             val colors = DndSupport.badgeColors(scenario)
             val sysIcon = DndSupport.loadScenarioIcon(ctx, card.notif?.sbn?.notification)
@@ -10597,7 +11797,8 @@ internal object Island {
             slot.art.visibility = View.VISIBLE
             slot.art.alpha = 1f
             slot.artRing.visibility = View.GONE
-            capsule?.setAccentColor(DndSupport.accentColor(scenario))
+            // v1.7.2-test23：后景预览里的免打扰卡（如「睡眠」#5CCACC）不再覆盖前景媒体胶囊的封面取色
+            if (updateAccent) capsule?.setAccentColor(DndSupport.accentColor(scenario))
         }
 
         /** 时钟胶囊贴边宽度：按当前标题/主数据实测宽度计算，左右各留 13dp 均匀边距 */
@@ -10661,17 +11862,64 @@ internal object Island {
             capsuleHost?.post { try { refreshDeckGlassBlur(force = true) } catch (_: Throwable) {} }
         }
 
-        private fun animateCapsuleHostWidthToGoal(goal: Int, duration: Long = 180L, onEnd: (() -> Unit)? = null) {
+        private fun animateCapsuleHostWidthToGoal(
+            goal: Int,
+            duration: Long = 180L,
+            onEnd: (() -> Unit)? = null,
+            segue: Boolean = false,
+        ) {
             val old = capsuleHostWidthAnim
             capsuleHostWidthAnim = null
             try { old?.cancel() } catch (_: Throwable) {}
+            if (!segue) clearCapsuleResizeBlur()
             capsuleHostWidthGoal = goal
             val to = resolveHostWidthPx(goal)
             val from = if (capsuleHostWidthNow > 0) capsuleHostWidthNow else resolveHostWidthPx(frontHostWidthGoal())
             if (Math.abs(from - to) <= 1) {
                 applyCapsuleHostWidthPx(to, freezeBlur = false)
+                clearCapsuleResizeBlur()
                 releaseDeckBlurFreeze()
                 onEnd?.invoke()
+                return
+            }
+            if (segue) {
+                // v1.7.2-test3 借用 ColorOS 17 WidthChangeAnimatorFragment：两段宽度（快段 + 收束段）+ 内容动态模糊 0→3dp→0
+                val base = baseHostWidthPx()
+                val deltaPx = to - from
+                val over = if (Math.abs(deltaPx) >= dp(10)) {
+                    (to + if (deltaPx > 0) dp(5) else -dp(5)).coerceIn(dp(104), base)
+                } else to
+                val seg1Frac = 0.46f
+                val maxBlur = dpf(3f)
+                val anim = ValueAnimator.ofFloat(0f, 1f)
+                anim.duration = duration.coerceAtLeast(80L)
+                anim.addUpdateListener { va ->
+                    val q = (va.animatedValue as? Float ?: 1f).coerceIn(0f, 1f)
+                    val w: Int
+                    if (q < seg1Frac) {
+                        val t = q / seg1Frac
+                        w = Math.round(from + (over - from) * s4AInterp.getInterpolation(t)).toInt()
+                    } else {
+                        val t = (q - seg1Frac) / (1f - seg1Frac)
+                        w = Math.round(over + (to - over) * oppoSettleCurve.getInterpolation(t)).toInt()
+                    }
+                    applyCapsuleHostWidthPx(w, freezeBlur = true)
+                    val bt = if (q < 0.5f) oppoOpenCurve.getInterpolation(q / 0.5f)
+                    else oppoOpenCurve.getInterpolation((1f - q) / 0.5f)
+                    applyCapsuleResizeBlur(maxBlur * bt)
+                }
+                anim.addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (capsuleHostWidthAnim !== animation) return
+                        capsuleHostWidthAnim = null
+                        applyCapsuleHostWidthPx(to, freezeBlur = false)
+                        clearCapsuleResizeBlur()
+                        releaseDeckBlurFreeze()
+                        onEnd?.invoke()
+                    }
+                })
+                capsuleHostWidthAnim = anim
+                anim.start()
                 return
             }
             val anim = ValueAnimator.ofFloat(from.toFloat(), to.toFloat())
@@ -10707,7 +11955,7 @@ internal object Island {
             val canAnimate = animate && currently > 0 && prevGoal != -1 && !swipingCard && !animatingDeckSwitch &&
                 !animatingCapsule && !liveMorphActive
             if (canAnimate) {
-                animateCapsuleHostWidthToGoal(goal, 190L)
+                animateCapsuleHostWidthToGoal(goal, 190L, null, segue = true)
             } else {
                 val old = capsuleHostWidthAnim
                 capsuleHostWidthAnim = null
@@ -10719,8 +11967,19 @@ internal object Island {
 
         private fun applyArtStyle(slot: CardSlotViews, isMusic: Boolean) {
             if (slot.lastArtIsMusic == isMusic && isMusic) {
+                // 媒体卡每次绑定前会先走 applyClockCardStyle(false) 把图标槽压到 32dp；
+                // 这里必须重新拉回媒体专属 38dp，否则重绘一次后封面就永久缩小一圈。
+                val wrap = slot.artWrap
+                val lp = wrap.layoutParams as? LinearLayout.LayoutParams
+                val sz = dp(38)
+                if (lp != null && (lp.width != sz || lp.height != sz || lp.leftMargin != 0)) {
+                    lp.width = sz; lp.height = sz; lp.leftMargin = 0
+                    wrap.layoutParams = lp
+                }
                 slot.art.setPadding(0, 0, 0, 0)
                 slot.art.background = null
+                slot.art.scaleX = 1f
+                slot.art.scaleY = 1f
                 return
             }
             slot.lastArtIsMusic = isMusic
@@ -10730,7 +11989,7 @@ internal object Island {
             val lp = wrap.layoutParams as? LinearLayout.LayoutParams ?: return
             if (isMusic) {
                 val sz = dp(38)
-                if (lp.width != sz || lp.leftMargin != 0) {
+                if (lp.width != sz || lp.height != sz || lp.leftMargin != 0) {
                     lp.width = sz; lp.height = sz; lp.leftMargin = 0
                     wrap.layoutParams = lp
                 }
@@ -10748,7 +12007,7 @@ internal object Island {
             } else {
                 val sz = dp(32)
                 val ml = dp(4)
-                if (lp.width != sz || lp.leftMargin != ml) {
+                if (lp.width != sz || lp.height != sz || lp.leftMargin != ml) {
                     lp.width = sz; lp.height = sz; lp.leftMargin = ml
                     wrap.layoutParams = lp
                 }
@@ -11037,6 +12296,7 @@ internal object Island {
                     elevation = 0f
                     outlineAmbientShadowColor = Color.TRANSPARENT
                     outlineSpotShadowColor = Color.TRANSPARENT
+                    setScreenActive(screenInteractive)
                     setOnClickListener {
                         LockIslandHook.diag("tap: deck front=$isFrontRole open=$liveWindowOpen anim=$animatingLive age=${android.os.SystemClock.elapsedRealtime() - liveOpenedAt}ms")
                         if (!isFrontRole) return@setOnClickListener
@@ -12565,6 +13825,14 @@ internal object Island {
             return null
         }
 
+        private fun mediaFlowUid(pkg: String): Int {
+            val nativeUid = Island.currentMediaAppUid()
+            if (nativeUid > 0) return nativeUid
+            return try {
+                ctx.packageManager.getApplicationInfo(pkg, 0).uid
+            } catch (_: Throwable) { -1 }
+        }
+
         private fun bindCardToSlot(
             slot: CardSlotViews,
             card: IslandCard,
@@ -12655,9 +13923,9 @@ internal object Island {
                     // v1.3.64 标准宽度胶囊：时钟右侧显示状态，录音右侧显示迷你实时声波
                     // v1.3.88 手电筒：白底圆形徽章 + 标题 + 右侧亮度文字
                     when {
-                        flashlightCard -> bindFlashlightGlyph(slot, card)
-                        clockCard -> bindClockGlyph(slot, card)
-                        else -> bindRecorderGlyph(slot, card)
+                        flashlightCard -> bindFlashlightGlyph(slot, card, isFront)
+                        clockCard -> bindClockGlyph(slot, card, isFront)
+                        else -> bindRecorderGlyph(slot, card, isFront)
                     }
                     slot.clockCompactW = measureClockCapsuleWidth(slot)
                     setVisIfChanged(slot.playBtn, View.GONE)
@@ -12690,7 +13958,7 @@ internal object Island {
                     when {
                         feed != null -> bindFeedIcon(slot.art, feed, updateAccent = isFront)
                         live != null -> bindLiveIcon(slot.art, live, updateAccent = isFront)
-                        card.isDnd -> bindDndGlyph(slot, card)
+                        card.isDnd -> bindDndGlyph(slot, card, isFront)
                         notif != null -> bindNotificationIcon(slot.art, notif, updateAccent = isFront)
                         else -> setAppIcon(slot.art, card.pkg, updateAccent = isFront)
                     }
@@ -12699,6 +13967,15 @@ internal object Island {
                     setVisIfChanged(slot.badge, View.GONE)
                     setVisIfChanged(slot.miniWave, View.GONE)
                 }
+            }
+            // v1.7.2-test12：前景音乐胶囊挂系统音频流光，其它卡片/后景壳关闭
+            if (isFront) {
+                val isMusicCard = card.tier == CardTier.MUSIC && card.media != null
+                capsule?.setMusicFlowLight(
+                    isMusicCard,
+                    isMusicCard && card.playing,
+                    if (isMusicCard) mediaFlowUid(card.pkg) else -1
+                )
             }
         }
 
@@ -12715,11 +13992,20 @@ internal object Island {
             if (activeCardIndex >= cards.size) activeCardIndex = 0
             val card = cards[activeCardIndex]
             val multi = cards.size > 1
-            setVisIfChanged(backCapsule, if (multi) View.VISIBLE else View.GONE)
+            // v1.7.2-test5 上拉展开/已展开阶段保持后景玻璃卡停绘，防止缩放动画中双层叠加拖影
+            setVisIfChanged(backCapsule, if (multi && !pullingExpand && !expanded) View.VISIBLE else View.GONE)
             refreshBracketVisibility()
             renderPageDots(cards.size, activeCardIndex)
             frontSlot?.let { slot ->
+                val oldTitle = slot.title.text
+                val oldSub = slot.sub.text
+                val oldTitleStr = oldTitle?.toString() ?: ""
+                val oldSubStr = oldSub?.toString() ?: ""
                 bindCardToSlot(slot, card, activeCardIndex, cards.size, isFront = true)
+                // v1.7.2-test10 秒表/倒计时/录音/手电筒是高频原地刷新的动态文本，不走柔化换字，避免每 10ms 重播淡出淡入造成闪烁
+                if (!isClockCard(card) && !isFlashlightCard(card)) {
+                    try { maybeSoftSwapSlotText(slot, oldTitle, oldSub, oldTitleStr, oldSubStr) } catch (_: Throwable) {}
+                }
             }
             if (capsuleBaseSideMargin >= 0) {
                 syncCapsuleHostWidthToFront(animate = capsuleHostWidthNow > 0 && !swipingCard && !animatingDeckSwitch)
@@ -12830,7 +14116,7 @@ internal object Island {
                             val goal = frontHostWidthGoal()
                             val to = resolveHostWidthPx(goal)
                             capsuleHostWidthGoal = goal
-                            if (Math.abs(to - capsuleHostWidthNow) > 1) animateCapsuleHostWidthToGoal(goal, 160L)
+                            if (Math.abs(to - capsuleHostWidthNow) > 1) animateCapsuleHostWidthToGoal(goal, 160L, null, segue = true)
                             else applyCapsuleHostWidthPx(to, freezeBlur = false)
                         }
                     }
@@ -12885,10 +14171,24 @@ internal object Island {
                 return
             }
             try { ensureStackAnimIfStale() } catch (_: Throwable) {}
+            try { ensureSceneIfStale() } catch (_: Throwable) {}
             val cfg = Config.read()
             cachedCfg = cfg
             Island.globalCfg = cfg
             try { syncNativeFlashlightHidden() } catch (_: Throwable) {}
+            if (lastMediaFlowLightCfg == null) lastMediaFlowLightCfg = cfg.mediaFlowLightEnabled
+            if (lastMediaFlowLightCfg != cfg.mediaFlowLightEnabled) {
+                lastMediaFlowLightCfg = cfg.mediaFlowLightEnabled
+                val cur = cards.getOrNull(activeCardIndex)
+                val isMusic = showingMusic && cur?.tier == CardTier.MUSIC && cur.media != null
+                try {
+                    capsule?.setMusicFlowLight(
+                        isMusic,
+                        isMusic && cur?.playing == true,
+                        if (isMusic) mediaFlowUid(cur?.pkg ?: "") else -1
+                    )
+                } catch (_: Throwable) {}
+            }
             if (cfg.bracketStyle != lastBracketStyleCfg) {
                 lastBracketStyleCfg = cfg.bracketStyle
                 bracketCornerStyle = cfg.bracketStyle == 1
@@ -12901,6 +14201,7 @@ internal object Island {
             lastDisableFpAvoid = cfg.disableFingerprintAvoidance
 
             val baseLocked = isKeyguardBaseLocked()
+            lastBaseLocked = baseLocked
             if (!baseLocked) {
                 liveBouncerGuard = false
                 try { launchPendingNavIfUnlocked() } catch (_: Throwable) {}
@@ -12950,7 +14251,8 @@ internal object Island {
             )
 
             // v1.3.10 收起动画进行中：tick 不干预卡片/胶囊状态，避免动画被 dismiss 或胶囊重绘打断
-            if (animatingLive && !liveWindowOpen) return
+            // v1.7.2-test25 尾段提前显形真实胶囊时允许 tick 渲染底部胶囊（liveCloseCapsuleRevealed）
+            if (animatingLive && !liveWindowOpen && !liveCloseCapsuleRevealed) return
 
             // 记录本轮更新前真实显示在前景的卡片，供新通知/亮屏临时置顶结束后归还前景、以及到期退场动画判断
             val displayedFrontBefore = cards.getOrNull(
@@ -12983,8 +14285,51 @@ internal object Island {
             // v1.3.37 亮屏 3 秒置顶期间忽略系统唤醒触发的通知刷新（upd），也不拆新消息轮播：
             // 单应用只展示该应用最新通知，多应用只展示聚合通知胶囊
             val wakeSuppressEvents = nowMs < notifWakeSuppressUntil
-            val changedEvents = if (trackingFirstScan || wakeSuppressEvents) emptyList() else
-                (newNormalIds + updatedNormalIds).distinct()
+            // v1.7.2-test4 亮屏抑制窗口只拦截系统唤醒引起的旧通知刷新（通知时间早于本次亮屏）；
+            // 亮屏后真正新到/更新的通知立即放行，3 秒展示期间来新消息也能马上弹新胶囊并重新计时。
+            val postWakeFreshIds = if (wakeSuppressEvents && !trackingFirstScan && wakeScreenOnWallMs > 0L) {
+                (newNormalIds + updatedNormalIds).distinct().filter { id ->
+                    val item = itemById[id]
+                    val t = item?.let { maxOf(it.sbn.postTime, it.sbn.notification.`when`) }?.takeIf { it > 0L } ?: 0L
+                    t >= wakeScreenOnWallMs
+                }
+            } else emptyList()
+            val rawChangedEvents = if (trackingFirstScan) emptyList()
+                else if (wakeSuppressEvents) postWakeFreshIds
+                else (newNormalIds + updatedNormalIds).distinct()
+            var changedEvents = rawChangedEvents
+            if (wakeSuppressEvents && !trackingFirstScan) {
+                val rawEventCount = (newNormalIds + updatedNormalIds).distinct().size
+                if (rawEventCount > 0) {
+                    LockIslandHook.diag(
+                        "notif: wake suppress filter raw=$rawEventCount kept=${postWakeFreshIds.size} " +
+                            "wakeAge=${wallNow - wakeScreenOnWallMs}ms"
+                    )
+                }
+            }
+            val canStashFresh = screenInteractive && !expanded && !liveWindowOpen && !swipingCard && !pullingExpand &&
+                !inMusicKeyguard && !liveCapsuleHidden && !animatingLive && !liveMorphActive
+            if (pendingFreshEventIds.isNotEmpty() &&
+                (!canStashFresh || nowMs - pendingFreshEventAt > 1800L)
+            ) {
+                pendingFreshEventIds.clear()
+                pendingFreshEventAt = 0L
+            }
+            if (canStashFresh) {
+                val newForStash = rawChangedEvents.filter { it !in pendingFreshEventIds }
+                if (newForStash.isNotEmpty()) {
+                    pendingFreshEventIds.addAll(newForStash)
+                    pendingFreshEventAt = nowMs
+                }
+            }
+            if (pendingFreshEventIds.isNotEmpty()) {
+                pendingFreshEventIds.retainAll(passNormalKeySet)
+                if (pendingFreshEventIds.isNotEmpty()) {
+                    changedEvents = (rawChangedEvents + pendingFreshEventIds).distinct()
+                } else {
+                    pendingFreshEventAt = 0L
+                }
+            }
             val changedEventSet = changedEvents.toSet()
             // v1.3.81 亮屏抑制窗口内（notifWakeSuppressUntil）也识别刚随亮屏出现的新单胶囊：
             // 通知到达把屏幕唤醒时，首轮 tick 的通知会被 wakeSuppressEvents 吞掉，导致单胶囊入场动画永远不触发；
@@ -13076,6 +14421,16 @@ internal object Island {
             }
 
             if (changedEvents.isNotEmpty() && (idleForFresh || liveOverlayContext)) {
+                if (pendingFreshEventIds.isNotEmpty()) {
+                    val pendAge = nowMs - pendingFreshEventAt
+                    if (pendAge > 20L) {
+                        LockIslandHook.diag("notif: pending fresh events consumed n=${pendingFreshEventIds.size} age=${pendAge}ms")
+                    } else {
+                        LockIslandHook.diag("notif: pending fresh events consumed n=${pendingFreshEventIds.size}")
+                    }
+                    pendingFreshEventIds.clear()
+                    pendingFreshEventAt = 0L
+                }
                 // 任何普通通知新到/更新：先开启 3 秒临时置顶；多余通知单独拆出展示 3 秒再融合
                 if (liveWindowOpen) {
                     notifPriorityUntil = nowMs + freshNotifHoldMs
@@ -13281,6 +14636,10 @@ internal object Island {
                 if (swipingCard || animatingDeckSwitch) return
                 if (sig == lastSignature) return
                 lastSignature = sig
+                if (liveRevealedCardId != null && liveRevealedCardId == curCard.id) {
+                    liveRevealedCardId = null
+                    return
+                }
                 renderCurrentCard()
                 return
             }
@@ -13474,6 +14833,10 @@ internal object Island {
             if (swipingCard || animatingDeckSwitch) return
             if (sig == lastSignature) return
             lastSignature = sig
+            if (liveRevealedCardId != null && liveRevealedCardId == curCard.id && !forceNotifFront) {
+                liveRevealedCardId = null
+                return
+            }
 
             val prevFrontWasNormal = displayedFrontBefore?.tier == CardTier.NORMAL
             val returningToExpandable = (mergeFreshExpiredOnTick || priorityExpiredOnTick) && prevFrontWasNormal &&
@@ -13534,6 +14897,10 @@ internal object Island {
                 val wasPlaying = m.playbackState?.state == PlaybackState.STATE_PLAYING
                 if (wasPlaying) m.transportControls.pause()
                 else m.transportControls.play()
+                // v1.7.2-test12：播放/暂停点按立即切换流光动态/静态，不等下一轮 tick
+                if (showingMusic) {
+                    capsule?.setMusicFlowLight(true, !wasPlaying, mediaFlowUid(m.packageName ?: ""))
+                }
                 // v1.3.24 乐观同步封面自转：点击播放/暂停立即起转/停住，不等待下一轮 400ms tick
                 frontSlot?.let { slot ->
                     if (slot.lastArtIsMusic == true && slot.artTrackKey != null) {
