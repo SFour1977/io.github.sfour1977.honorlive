@@ -1153,15 +1153,34 @@ internal class LiveGlassCardView(context: Context) : FrameLayout(context) {
     }
 
     fun setBareGlassMode(on: Boolean) {
-        if (bareGlassMode != on) { bareGlassMode = on; invalidate() }
+        if (bareGlassMode != on) {
+            bareGlassMode = on
+            // v1.7.2-test32 地图卡与普通卡的原生玻璃策略不同，切换卡片类型时强制重算
+            glassSig = ""
+            if (!pageMode && width > 0 && height > 0) post { refreshGlass(true) } else invalidate()
+        }
     }
 
     fun refreshGlass(force: Boolean = false) {
         if (pageMode) return
         if (width <= 0 || height <= 0) return
         val wb = Island.shouldUseWindowBackdrop(context)
-        val sig = "${width}x${height}:r=${cornerRadiusPx.toInt()}:wb=$wb"
+        val musicKeyguard = Island.isInMusicKeyguardMode()
+        val sig = "${width}x${height}:r=${cornerRadiusPx.toInt()}:wb=$wb:mk=$musicKeyguard:bare=$bareGlassMode"
         if (!force && sig == glassSig) return
+        if (bareGlassMode) {
+            // v1.7.2-test75 只有地图卡必须无条件绕开原生玻璃（内嵌 SurfaceView 挂 HnMaterial 会被同窗采样压成磨砂）。
+            // 普通实况卡在景深开（wb=false）时也要继续走 HnMaterial 的窗内采样玻璃；此前一并绕开会退回自绘暗色 scrim，小卡片明显发暗。
+            Island.clearNativeGlass(context, this)
+            glassMode = 0
+            glassSig = sig
+            if (lastGlassLogged != 0) {
+                lastGlassLogged = 0
+                try { LockIslandHook.diag("live: card glass bypass (bare=$bareGlassMode, wb=$wb, mk=$musicKeyguard) ${width}x${height}") } catch (_: Throwable) {}
+            }
+            invalidate()
+            return
+        }
         glassMode = Island.applyNativeGlassBlurRounded(context, this, cornerRadiusPx)
         glassSig = if (glassMode != 0) sig else ""
         if (lastGlassLogged != glassMode) {
@@ -1780,6 +1799,8 @@ internal class LiveWindowPanel(
 
     /** tick 每 400ms 调用：内容签名变化才重建；音乐进度/播放态原地刷新 */
     fun update(cardData: IslandCard, index: Int, total: Int) {
+        // v1.7.2-test42 景深效果/音乐锁屏模式可能在卡片打开期间切换：每轮更新顺手校验玻璃策略（未变化时 refreshGlass 内部直接返回）
+        card.refreshGlass()
         applyColors()
         val oldCard = boundCard
         val newNavKey = navLiveKey(cardData)

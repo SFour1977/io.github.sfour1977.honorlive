@@ -151,9 +151,99 @@ class LockIslandHook : IXposedHookLoadPackage {
         @Volatile var systemUiClassLoader: ClassLoader? = null
         @Volatile var keyguardViewManagerRef: WeakReference<Any>? = null
 
+        private val diagThrottleLock = Any()
+        private var diagLastMsg: String? = null
+        private var diagLastAt = 0L
+        private var diagSuppressed = 0
+        private val diagQueueLock = Any()
+        private val diagQueue = java.util.ArrayDeque<String>()
+        private var diagFlushScheduled = false
+        private var diagHandler: android.os.Handler? = null
+        private var diagHandlerThread: android.os.HandlerThread? = null
+
+        private fun ensureDiagHandlerLocked(): android.os.Handler {
+            var h = diagHandler
+            if (h == null) {
+                val t = android.os.HandlerThread("IslandDiag").apply { start() }
+                diagHandlerThread = t
+                h = android.os.Handler(t.looper)
+                diagHandler = h
+            }
+            return h
+        }
+
+        private const val DIAG_LOG_MAX_BYTES = 4L * 1024 * 1024
+
+        private fun rotateDiagLogIfNeeded() {
+            try {
+                if (LOG_FILE.length() <= DIAG_LOG_MAX_BYTES) return
+                val old = File(LOG_FILE.parentFile, LOG_FILE.name + ".old")
+                try { if (old.exists()) old.delete() } catch (_: Throwable) {}
+                if (!LOG_FILE.renameTo(old)) LOG_FILE.writeText("")
+            } catch (_: Throwable) {}
+        }
+
+        private fun flushDiagQueue() {
+            val lines = ArrayList<String>(64)
+            var more = false
+            synchronized(diagQueueLock) {
+                while (diagQueue.isNotEmpty() && lines.size < 256) lines.add(diagQueue.removeFirst())
+                if (diagQueue.isEmpty()) diagFlushScheduled = false else more = true
+            }
+            if (lines.isNotEmpty()) {
+                val sb = StringBuilder()
+                for (line in lines) {
+                    sb.append(line)
+                    try { XposedBridge.log(line.trimEnd()) } catch (_: Throwable) {}
+                }
+                try {
+                    synchronized(LOG_FILE) {
+                        rotateDiagLogIfNeeded()
+                        LOG_FILE.appendText(sb.toString())
+                    }
+                } catch (_: Throwable) {}
+            }
+            if (more) {
+                try { synchronized(diagQueueLock) { diagHandler }?.post { flushDiagQueue() } } catch (_: Throwable) {}
+            }
+        }
+
         fun diag(msg: String) {
-            try { XposedBridge.log("$TAG $msg") } catch (_: Throwable) {}
-            try { synchronized(LOG_FILE) { LOG_FILE.appendText("$TAG $msg\n") } } catch (_: Throwable) {}
+            // v1.7.2-test90 同一消息 800ms 内节流；日志先入队，由后台 HandlerThread 合并批量写文件/logcat，
+            // 避免 SystemUI 主线程同步 open/append/close 文件造成掉帧和额外功耗
+            val now = android.os.SystemClock.elapsedRealtime()
+            var dropped = 0
+            val skip = synchronized(diagThrottleLock) {
+                if (msg == diagLastMsg && now - diagLastAt < 800L) {
+                    diagSuppressed++
+                    true
+                } else {
+                    dropped = diagSuppressed
+                    diagSuppressed = 0
+                    diagLastMsg = msg
+                    diagLastAt = now
+                    false
+                }
+            }
+            if (skip) return
+            val line = if (dropped > 0) "$TAG $msg (suppressed ${dropped}x)\n" else "$TAG $msg\n"
+            var startFlush: Pair<android.os.Handler, Boolean>? = null
+            synchronized(diagQueueLock) {
+                if (diagQueue.size >= 256) diagQueue.removeFirst()
+                diagQueue.addLast(line)
+                if (!diagFlushScheduled) {
+                    diagFlushScheduled = true
+                    startFlush = ensureDiagHandlerLocked() to (diagQueue.size >= 48)
+                }
+            }
+            val sf = startFlush ?: return
+            try {
+                if (sf.second) sf.first.post { flushDiagQueue() }
+                else sf.first.postDelayed({ flushDiagQueue() }, 250L)
+            } catch (_: Throwable) {
+                synchronized(diagQueueLock) { diagFlushScheduled = false }
+                try { flushDiagQueue() } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -952,6 +1042,13 @@ class LockIslandHook : IXposedHookLoadPackage {
             })
             diag("probe: StatusBarKeyguardViewManager constructor hooked")
         } catch (t: Throwable) { diag("probe: StatusBarKeyguardViewManager hook failed: ${t.message}") }
+
+        // 5e. v1.7.2-test70 抓取原生时钟的 BlurManager / IViewDataProvider，叠层时间复用同一路 HnMaterial 液态玻璃
+        try {
+            Island.installClockBlurCaptureHook(lpparam.classLoader)
+        } catch (t: Throwable) {
+            diag("probe: clock blur capture hook failed: ${t.message}")
+        }
 
         // 6. 通知栈挂载点
         try {
@@ -1878,20 +1975,19 @@ internal class NotificationStackDrawable(
     companion object {
         const val SLOT_HEIGHT_DP = 32f
         private const val ICON_RATIO = 0.84f
-        /** v1.3.84 4～5 枚：图标撑满 32dp 槽高；5 枚采用 2/3 遮盖（仅露出 1/3），4 枚用略松的过渡比例 */
+        /** v1.3.84 4～5 枚：图标撑满 32dp 槽高；v1.7.2-test92 5 枚与 4 枚统一 58% 遮盖比例 */
         private const val OVERLAP_4 = 0.58f
-        private const val OVERLAP_5 = 2f / 3f
+        private const val OVERLAP_5 = OVERLAP_4
 
         private fun iconRatioForCount(count: Int): Float = if (count >= 4) 1f else ICON_RATIO
 
         fun overlapRatioForCount(n: Int): Float = when {
-            n >= 5 -> OVERLAP_5
-            n == 4 -> OVERLAP_4
+            n >= 4 -> OVERLAP_4
             n == 3 -> 0.20f
             else -> 0.18f
         }
 
-        /** 2 枚约 49dp、3 枚约 70dp、4 枚约 73dp、5 枚约 75dp：不挤占右侧「N 条通知」标题 */
+        /** 2 枚约 49dp、3 枚约 70dp、4 枚约 73dp、5 枚约 86dp（与 4 枚同 58% 遮盖，中心间距 13.44dp） */
         fun widthDpForCount(count: Int): Int {
             val n = count.coerceIn(1, 5)
             val icon = SLOT_HEIGHT_DP * iconRatioForCount(n)
@@ -2445,6 +2541,40 @@ private class PageDotsView(context: Context) : View(context) {
 
 internal object Island {
     private val controllers = WeakHashMap<ViewGroup, Controller>()
+    // v1.7.2-test70 原生时钟 BlurManager provider/state 缓存，供 5/6/9 号样式叠层时间复用 HnMaterial 液态玻璃
+    internal var nativeClockBlurProviderRef: Any? = null
+    internal var nativeClockBlurStateRef: Any? = null
+
+    /** v1.7.2-test70 抓取原生时钟注册给 keyguardengine BlurManager 的 provider/state；叠层复用原生 HnMaterial 液态玻璃 */
+    fun installClockBlurCaptureHook(cl: ClassLoader) {
+        val cls = try {
+            XposedHelpers.findClass("kge027.a", cl)
+        } catch (_: Throwable) {
+            Class.forName("kge027.a", false, cl)
+        }
+        XposedBridge.hookAllMethods(cls, "a", object : XC_MethodHook() {
+            override fun afterHookedMethod(p: XC_MethodHook.MethodHookParam) {
+                try {
+                    if (p.args == null || p.args.size < 2) return
+                    val provider = p.args[0] ?: return
+                    if (java.lang.reflect.Proxy.isProxyClass(provider.javaClass)) return
+                    val need = XposedHelpers.callMethod(provider, "isNeedBlur") as? Boolean ?: false
+                    if (!need) return
+                    val vt = XposedHelpers.callMethod(provider, "getViewType") ?: return
+                    val vtFirst = try { XposedHelpers.callMethod(vt, "getFirst") } catch (_: Throwable) { null }
+                    if (vtFirst?.toString() != "clock_view") return
+                    val state = p.args[1]
+                    val changed = provider !== nativeClockBlurProviderRef || state !== nativeClockBlurStateRef
+                    nativeClockBlurProviderRef = provider
+                    nativeClockBlurStateRef = state
+                    if (changed) {
+                        LockIslandHook.diag("probe: clock blur provider captured provider=${provider.javaClass.name} state=${state?.javaClass?.name} viewType=$vtFirst")
+                    }
+                } catch (_: Throwable) {}
+            }
+        })
+        LockIslandHook.diag("probe: clock blur provider capture hooked")
+    }
 
     /**
      * 提取荣耀 DynamicCardView 卡片内容区内的主图标（与胶囊态图标同源）。
@@ -2523,6 +2653,7 @@ internal object Island {
     @Volatile var isDarkForeground: Boolean = false
     @Volatile private var lastLoggedThemeSig = ""
     @Volatile private var lastLoggedGlassSig = ""
+    private var lastLoggedClearGlassSig = ""
 
     private fun resolvePickedIntColor(colorObj: Any?): Int? {
         if (colorObj == null) return null
@@ -2877,6 +3008,40 @@ internal object Island {
         } catch (_: Throwable) {
             return 0
         }
+    }
+
+    /** v1.7.2-test32 清除视图上的原生 HnMaterial/ViewBlur（景深/静态壁纸下地图卡需要绕开窗内采样磨砂） */
+    fun clearNativeGlass(ctx: Context, view: View) {
+        val cl = LockIslandHook.systemUiClassLoader ?: return
+        var blurRemoved = false
+        try {
+            val viewBlurCls = XposedHelpers.findClass(LockIslandHook.VIEW_BLUR_CLASS, cl)
+            XposedHelpers.callStaticMethod(viewBlurCls, "removeBlur", view)
+            blurRemoved = true
+        } catch (_: Throwable) {}
+        var materialCleared = false
+        try {
+            val mPkg = "com.hihonor.android.graphics.material."
+            val mgrCls = XposedHelpers.findClass(mPkg + "HnMaterialManager", cl)
+            val matCls = XposedHelpers.findClass(mPkg + "HnMaterial", cl)
+            val optCls = XposedHelpers.findClass(mPkg + "HnMaterialOpt", cl)
+            // v1.7.2-test47 必须精确取 (View, HnMaterial, HnMaterialOpt) 重载：mgrCls.methods 顺序不稳定，
+            // 之前按参数个数随手取 3 参重载可能拿到 RenderNode/SurfaceControl/ViewRootImpl 版本，
+            // invoke(view,...) 抛 argument type mismatch 被吞掉，导致切换卡片后 HnMaterial 根本没清掉、地图仍被磨砂模糊
+            val m = mgrCls.getMethod("setHnMaterial", View::class.java, matCls, optCls)
+            m.isAccessible = true
+            m.invoke(null, view, null, null)
+            materialCleared = true
+        } catch (t: Throwable) {
+            try { LockIslandHook.diag("glass: clear HnMaterial failed ${t.javaClass.simpleName}: ${t.message}") } catch (_: Throwable) {}
+        }
+        try {
+            val sig = "clear:${System.identityHashCode(view)}:$blurRemoved:$materialCleared"
+            if (sig != lastLoggedClearGlassSig) {
+                lastLoggedClearGlassSig = sig
+                LockIslandHook.diag("glass: clearNativeGlass view=${view.javaClass.simpleName} blur=$blurRemoved mat=$materialCleared")
+            }
+        } catch (_: Throwable) {}
     }
 
     fun drawNativeHighlightStroke(canvas: Canvas, w: Int, h: Int, path: Path): Boolean {
@@ -3422,6 +3587,26 @@ internal object Island {
         }
     }
 
+    /**
+     * v1.7.2-test79 立即结束原生媒体锁屏退出动画（MusicKeyguardSeamlessAnimator / MusicKeyguardTransitionAnimator）。
+     * 该动画会用几秒时间连续改写锁屏时钟的 fontVariationSettings(HGHT)/位置/字号；与模块第2组时钟避让叠加时，
+     * 肉眼会看到时钟从原生高大竖体极缓慢地变成宽体小号。展开卡片时把系统退场动画直接推进到终点，再套模块避让，
+     * 就不会再出现这段缓慢变形。
+     */
+    fun forceEndNativeMusicExitAnimation(): Boolean {
+        val cl = LockIslandHook.systemUiClassLoader ?: return false
+        return try {
+            val mkCls = XposedHelpers.findClass(LockIslandHook.MUSIC_KEYGUARD_CLASS, cl)
+            val mkInst = XposedHelpers.callStaticMethod(mkCls, "getInstance") ?: return false
+            XposedHelpers.callMethod(mkInst, "forceEndExitAnimation")
+            LockIslandHook.diag("mk: forceEndExitAnimation invoked from island tap")
+            true
+        } catch (t: Throwable) {
+            LockIslandHook.diag("forceEndExitAnimation failed: ${t.message}")
+            false
+        }
+    }
+
     fun enterNativeMusicKeyguard(): Boolean {
         val panel = mediaPanelRef?.get()
         val data = mediaDataRef?.get()
@@ -3939,6 +4124,9 @@ internal object Island {
         // v1.3.30 展开大卡时与原生锁屏小部件（天气/闹钟/耳机胶囊）联动：随卡片高度自适应上移，卡片与时钟一起让位，避免重叠
         private val dockedKeyguardWidgets = ArrayList<View>()
         private val widgetBaseTrans = java.util.IdentityHashMap<View, Float>()
+        private val widgetBaseTransX = java.util.IdentityHashMap<View, Float>()
+        private val widgetBaseScaleX = java.util.IdentityHashMap<View, Float>()
+        private val widgetBaseScaleY = java.util.IdentityHashMap<View, Float>()
         private val widgetAncestorClips = ArrayList<Triple<ViewGroup, Boolean, Boolean>>()
         private var widgetDockBaseTop = Float.NaN
         private var widgetDockBaseBottom = Float.NaN
@@ -3947,6 +4135,12 @@ internal object Island {
         private var lastWidgetScanAt = 0L
         private var widgetDockLogged = false
         private var widgetScanWarned = false
+        // v1.7.2-test57 5/6/9 号样式：实况卡片收起为底部小卡片（胶囊）时仍保持 2/3 组小卡外观，不再恢复原生竖排
+        private var group2CapsuleApplied = false
+        // 小卡片态下 2/3 组时钟行底边（panel 坐标），用于把横排小组件摆在时钟下方而不是把时钟挤小
+        private var group2TimeBottomPanel = Float.NaN
+        // 退出锁屏岛/解锁清理期间禁止重新套用小卡片布局（此时 cards 还是上一轮旧数据，容易误判并把原生时钟锁死在小卡样式）
+        private var group2CapsuleSuppressed = false
         /** v1.2.7 全屏页常驻展开：熄屏/亮屏不退出，亮屏后仍保持展开（解锁到桌面才退出） */
         private var liveStickyOpen = false
         private var liveStickyCard: IslandCard? = null
@@ -3963,8 +4157,10 @@ internal object Island {
         private var pageHiddenClockAlpha = 1f
         // v1.3.0 内联大卡：原生锁屏时钟抬高/缩小避让
         private var clockCompactTarget = 1f
+        private var clockCompactScaleXTarget = 1f
         private var clockCompactApplied = false
         private var clockCompactScaleApplied = 1f
+        private var clockCompactScaleXApplied = 1f
         private var clockCompactShift = 0f
         private var clockCompactShiftApplied = 0f
         private var lastClockAppliedScale = 1f
@@ -3982,6 +4178,82 @@ internal object Island {
         private var clockOrigAlpha = 1f
         private var clockOrigPivotX = 0f
         private var clockOrigPivotY = 0f
+        // v1.7.2-test30 拆分式新时钟样式（SimpleHourWidget/SimpleMinuteWidget/SimpleSeparatorWidget）：
+        // 这些样式没有单个 TimeMinuteWidget，数字由多个独立控件组成；只对时钟数字控件做组合避让，不缩放整个 ClockViewLayout。
+        private data class SplitClockOrig(
+            val sx: Float, val sy: Float, val tx: Float, val ty: Float,
+            val alpha: Float, val pivotX: Float, val pivotY: Float
+        )
+        private var clockSplitViews = ArrayList<View>()
+        private val clockSplitOrig = HashMap<View, SplitClockOrig>()
+        private val clockSplitNatural = java.util.WeakHashMap<View, SplitClockOrig>()
+        private var clockSplitPivotX = 0f
+        private var clockSplitPivotY = 0f
+        private var clockSplitApplied = false
+        private var clockSplitScaleApplied = 1f
+        private var clockSplitScaleXApplied = 1f
+        private var clockSplitShiftApplied = 0f
+        private var lastSplitClockLog = ""
+        private var lastSplitProbeSig = ""
+        // v1.7.2-test77 从原生媒体锁屏退回普通锁屏并打开实况卡时，系统正在交换/动画时钟视图；
+        // 第2组样式先等系统过渡结束再改写 HGHT 轴和缩放，避免和系统原生时钟动画互相打断导致掉帧。
+        private var group2ClockAdaptSuppressUntil = 0L
+        private var lastGroup2SuppressLogAt = 0L
+        // v1.7.2-test78 从原生媒体页展开卡片后的第一次适配直接落到目标态，不播 280ms 缩放动画（避免看到时间样式变化动画）
+        private var group2ClockSnapUntil = 0L
+        // v1.7.2-test88 第2组从原生媒体页展开卡片：等待普通锁屏时钟布局切换的过渡帧里先隐藏未缩放的巨大时钟，
+        // 在普通锁屏布局第一帧落稳的 PreDraw 中直接套用紧凑目标并恢复显示，避免肉眼看到“巨大→缩小”的缩放动画
+        private var group2ExitHideListener: android.view.ViewTreeObserver.OnPreDrawListener? = null
+        private var group2ExitHidePanel: View? = null
+        private val group2ExitHiddenViews = ArrayList<View>()
+        private var group2ExitHideLastSig = ""
+        private var group2ExitHideFinalHits = 0
+        private var group2ExitHideSession = 0
+        // v1.7.2-test44 其余多行/多块时钟样式统一避让：收集小时/分钟/日期/星期/农历控件，重排成“日期一行 + 宽体时间一行”
+        private data class ClockRoleView(val kind: String, val view: View)
+        private data class ClockViewTarget(val view: View, val sx: Float, val sy: Float, val tx: Float, val ty: Float)
+        private var clockCustomManaged = ArrayList<View>()
+        private val clockCustomOrig = HashMap<View, SplitClockOrig>()
+        private val clockCustomAppliedTargets = HashMap<View, ClockViewTarget>()
+        private var clockCustomPlan: List<ClockViewTarget> = emptyList()
+        private var clockCustomApplied = false
+        private var lastClockCustomLog = ""
+        private var lastClockCustomPlanSig = ""
+        private val clockCustomAncestorClips = ArrayList<Triple<ViewGroup, Boolean, Boolean>>()
+        // v1.7.2-test34 按系统当前选中的时钟样式分组适配
+        private val CLOCK_DEFAULT_GROUP = setOf(1, 3, 4, 5, 7)
+        private val CLOCK_GROUP2 = setOf(8, 11)
+        // v1.7.2-test40 样式2/3大卡片：用系统可变字体原生 HGHT 轴把窄高数字压成宽体字形（非几何拉伸，笔画比例由字体轴设计保证）
+        private val CLOCK_WIDE_HGHT = 72f
+        private val STYLE12_CLOCK_HGHT = 180f
+        private val STYLE12_WIDTH_BOOST = 1.22f
+        // v1.7.2-test53 5/6/9 号样式（style_14/style_15/style_6）在实况卡片打开时切入 2/3 组宽体横排方案
+        // v1.7.2-test76 补上 10 号样式（style_2），同样在小卡/大卡打开时切 2/3 组外观，收起恢复原生
+        private val GROUP2_SWITCH_STYLES = setOf(14, 15, 6, 2)
+        private var clockWideAxisApplied = false
+        private var clockWideAxisDesired = false
+        private var clockWideAxisAppliedHght = 0f
+        private val clockWideAxisViews = ArrayList<android.widget.TextView>()
+        private val clockWideAxisOriginals = HashMap<android.widget.TextView, String?>()
+        private val style12TypefaceOriginals = HashMap<android.widget.TextView, android.graphics.Typeface?>()
+        private val group2TimeTextOriginals = HashMap<android.widget.TextView, String>()
+        private var group2ClockOverlay: android.widget.TextView? = null
+        private var lastGroup2OverlaySig = ""
+        private var lastGroup2OverlayMissLog = ""
+        private val group2OverlayHidden = LinkedHashMap<View, Float>()
+        private var group2OverlaySourceRoles: List<Pair<View, String>> = emptyList()
+        // v1.7.2-test70 叠层时间走 keyguardengine 原生 BlurManager + HnMaterial 液态玻璃，不再用旧的 GradientTextView/TextBlur 假材质
+        private var group2GlassAppliedKey = ""
+        private var group2GlassLastLog = ""
+        private var group2OverlayTriedClass: Class<*>? = null
+        private var group2PlanPanel: ViewGroup? = null
+        private var group2PlanPanelW = 0
+        private var group2PlanCardTop = 0
+        private var group2PlanDockTop = Float.NaN
+        private var group2PlanStyle = 0
+        private val clockWideAxisFrozenLps = HashMap<View, Pair<Int, Int>>()
+        private var currentClockStyleId = 0
+        private var lastClockStyleReadAt = 0L
         private var liveSuppressOpenUntil = 0L
         private val pageHiddenDateViews = ArrayList<Pair<View, Float>>()
         private var lastClockTextLog = ""
@@ -4610,6 +4882,15 @@ internal object Island {
         }
 
         private fun resetDeckRestState() {
+            // v1.7.2-test87 清理可能残留的换字淡出动画并把标题/副标题透明度复位，避免胶囊只剩玻璃框没有文字
+            try {
+                for ((tv, a) in textFadeAnims.toList()) {
+                    try { a.cancel() } catch (_: Throwable) {}
+                    tv.alpha = 1f
+                }
+                textFadeAnims.clear()
+                textFadePending.clear()
+            } catch (_: Throwable) {}
             cancelSingleNotifArrive(reset = true)
             val oldPopAnim = newNotifPopAnim
             newNotifPopAnim = null
@@ -4644,6 +4925,7 @@ internal object Island {
                 cap.scaleX = 1f
                 cap.scaleY = 1f
                 cap.alpha = 1f
+                cap.visibility = View.VISIBLE
                 cap.setPullHighlight(0f)
                 cap.onPressEnd()
                 cap.bringToFront()
@@ -4653,6 +4935,15 @@ internal object Island {
                 content.animate().cancel()
                 content.alpha = 1f
                 content.translationX = 0f
+                content.visibility = View.VISIBLE
+                // 极端情况下内容布局被遗留的旧路径摘走：重新挂回当前主胶囊，避免只剩空玻璃框
+                if (!morphOverlayActive && capsule != null && content.parent !== capsule) {
+                    try { (content.parent as? ViewGroup)?.removeView(content) } catch (_: Throwable) {}
+                    try {
+                        capsule?.addView(content, FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+                    } catch (_: Throwable) {}
+                }
             }
             backCapsule?.let { back ->
                 back.animate().cancel()
@@ -4676,6 +4967,20 @@ internal object Island {
                 releaseDeckBlurFreeze()
             }
             clearCapsuleResizeBlur()
+            // v1.7.2-test87 前端/背板角色与点击能力强一致：任何复位后主胶囊可点、背板不可点，标题/副标题可见
+            try {
+                val fp = frontSlot
+                val cp = capsule
+                if (fp != null && cp != null) {
+                    fp.title.alpha = 1f
+                    fp.sub.alpha = 1f
+                    fp.root.visibility = View.VISIBLE
+                    applyRoleInteractivity(cp, fp, true)
+                }
+                val bp = backSlot
+                val bk = backCapsule
+                if (bp != null && bk != null) applyRoleInteractivity(bk, bp, false)
+            } catch (_: Throwable) {}
             sceneClearExcept(AnimScene.CAPSULE_PHASE)
         }
 
@@ -4774,6 +5079,71 @@ internal object Island {
         fun shouldBlockMusicKeyguardEnter(): Boolean =
             liveWindowOpen && liveStickyOpen && cachedCfg.enabled && screenInteractive
 
+        /**
+         * v1.7.2-test87 静态兜底：底部胶囊应显示时若主胶囊角色/内容异常（主胶囊被隐藏或透明、内容被摘走或 alpha=0、
+         * 只剩背板玻璃框且不可点击），直接修复主胶囊与内容并重绘。所有动画/手势/展开页/实况页期间不介入。
+         */
+        private fun repairCapsuleVisualIfBroken(reason: String): Boolean {
+            try {
+                if (animatingCapsule || animatingLive || liveMorphActive || swipingCard || animatingDeckSwitch ||
+                    pullingExpand || livePullingDown || liveWindowOpen || expanded || morphOverlayActive) return false
+                if (singleNotifArriveAnim != null || newNotifPopAnim != null || notifMergeAnim != null || notifHideAnim != null) return false
+                if (liveCapsuleHidden || cards.isEmpty()) return false
+                val host = capsuleHost ?: return false
+                val r = root ?: return false
+                if (host.visibility != View.VISIBLE || r.visibility != View.VISIBLE) return false
+                val cap = capsule ?: return false
+                val slot = frontSlot ?: return false
+                val content = slot.root
+                val contentBad = content.visibility != View.VISIBLE || content.alpha < 0.95f ||
+                    Math.abs(content.translationX) > 1.5f || content.parent !== cap
+                val frontBad = !cap.isFrontRole || !cap.isClickable || cap.visibility != View.VISIBLE || cap.alpha < 0.95f
+                val emptySlot = slot.boundCardId == null ||
+                    (slot.title.alpha < 0.5f && slot.sub.alpha < 0.5f && slot.art.alpha < 0.5f)
+                val alphaBad = r.alpha < 0.95f || host.alpha < 0.95f
+                if (!contentBad && !frontBad && !emptySlot && !alphaBad) return false
+                LockIslandHook.diag("capsule: self-heal ($reason) contentBad=$contentBad frontBad=$frontBad empty=$emptySlot alphaBad=$alphaBad " +
+                    "vis=${cap.visibility}/${content.visibility}/${content.parent?.javaClass?.simpleName} " +
+                    "alpha=${r.alpha}/${host.alpha}/${cap.alpha}/${content.alpha} role=${cap.isFrontRole}/${cap.isClickable} bound=${slot.boundCardId}")
+                r.animate().cancel()
+                r.alpha = 1f
+                r.translationX = 0f
+                r.translationY = 0f
+                r.scaleX = 1f
+                r.scaleY = 1f
+                r.visibility = View.VISIBLE
+                host.animate().cancel()
+                host.alpha = 1f
+                host.translationX = 0f
+                host.translationY = 0f
+                host.scaleX = 1f
+                host.scaleY = 1f
+                host.visibility = View.VISIBLE
+                resetCapsuleAnimProps()
+                try { renderCurrentCard() } catch (_: Throwable) {}
+                return true
+            } catch (_: Throwable) { return false }
+        }
+
+        /** v1.7.2-test87 收起形变 ValueAnimator 被外部取消时不会回调 end（finish 不执行），这里在静态阶段兜底收尾并恢复胶囊 */
+        private fun repairStaleLiveMorphIfNeeded() {
+            try {
+                if (!liveMorphActive || liveMorphAnimator != null || animatingLive || livePullingDown || liveWindowOpen) return
+                LockIslandHook.diag("live: stale morph cleanup close=$liveClosingMorph revealed=$liveCloseCapsuleRevealed")
+                liveClosingMorph = false
+                liveCloseCapsuleRevealed = false
+                liveMorphOpening = false
+                liveOpenCapsuleKept = false
+                liveCloseOtherFading = false
+                finishLiveMorphVisual()
+                if (!liveCapsuleHidden) {
+                    ensureCapsuleFixedVisible()
+                    if (cards.isNotEmpty()) { try { renderCurrentCard() } catch (_: Throwable) {} }
+                    lastLiveCapsuleSig = ""
+                }
+            } catch (_: Throwable) {}
+        }
+
         /** v1.3.18 切换卡片/系统页面后若动画被打断，静态阶段兜底还原底部胶囊，防止停留在挤压/半透明变形状态 */
         private fun ensureCapsuleRestIfIdle() {
             val now = android.os.SystemClock.elapsedRealtime()
@@ -4789,6 +5159,7 @@ internal object Island {
                 LockIslandHook.diag("live: capsule anim stale -> force rest")
             }
             if (animatingCapsule || animatingLive || liveMorphActive || swipingCard || animatingDeckSwitch || pullingExpand || livePullingDown) return
+            if (singleNotifArriveAnim != null || newNotifPopAnim != null || notifMergeAnim != null || notifHideAnim != null) return
             val host = capsuleHost ?: return
             val cap = capsule
             val hostBad = Math.abs(host.scaleX - 1f) > 0.02f || Math.abs(host.scaleY - 1f) > 0.02f ||
@@ -4797,9 +5168,14 @@ internal object Island {
             // 只有明显卡在变形态时才强制复位
             val capBad = cap != null && (Math.abs(cap.scaleX - 1f) > 0.07f || Math.abs(cap.scaleY - 1f) > 0.07f ||
                 Math.abs(cap.translationX) > 3f || Math.abs(cap.translationY) > 3f || Math.abs(cap.alpha - 1f) > 0.05f)
-            if (hostBad) {
-                LockIslandHook.diag("live: capsule rest restore host=${host.scaleX}/${host.scaleY}/${host.alpha}/${host.translationY} cap=${cap?.scaleX}/${cap?.scaleY}/${cap?.alpha}")
+            val content = capsuleContent
+            val contentBad = content != null && (content.visibility != View.VISIBLE || Math.abs(content.alpha - 1f) > 0.05f ||
+                Math.abs(content.translationX) > 1.5f || (capsule != null && content.parent !== capsule))
+            val roleBad = cap != null && (!cap.isFrontRole || !cap.isClickable || cap.visibility != View.VISIBLE)
+            if (hostBad || contentBad || roleBad) {
+                LockIslandHook.diag("live: capsule rest restore host=${host.scaleX}/${host.scaleY}/${host.alpha}/${host.translationY} cap=${cap?.scaleX}/${cap?.scaleY}/${cap?.alpha} content=${content?.visibility}/${content?.alpha}/${content?.parent?.javaClass?.simpleName} role=${cap?.isFrontRole}/${cap?.isClickable}/${cap?.visibility}")
                 resetCapsuleAnimProps()
+                if (cards.isNotEmpty()) { try { renderCurrentCard() } catch (_: Throwable) {} }
             } else if (capBad && cap != null) {
                 LockIslandHook.diag("live: capsule outer rest restore cap=${cap.scaleX}/${cap.scaleY}/${cap.alpha}/${cap.translationY}")
                 cap.animate().cancel()
@@ -6355,6 +6731,10 @@ internal object Island {
                 return false
             }
 
+            if (!isEffectivelyVisible(capsule)) {
+                // v1.7.2-test87 若主胶囊处于异常透明/隐藏态（只剩背板框），先兜底修复再判断点击，避免整颗胶囊无法点击
+                try { repairCapsuleVisualIfBroken("touch") } catch (_: Throwable) {}
+            }
             if (!isEffectivelyVisible(capsule)) {
                 islandOwnsTouch = false
                 swipingCard = false
@@ -8138,7 +8518,7 @@ internal object Island {
         private fun findClockDigitsView(box: View): View? {
             var found: View? = null
             fun walk(v: View, depth: Int) {
-                if (found != null || depth > 7 || v.visibility != View.VISIBLE) return
+                if (found != null || depth > 40 || v.visibility != View.VISIBLE) return
                 val cls = v.javaClass.name
                 if (cls.contains("TimeMinuteWidget") && v.width > 0 && v.height > 0) {
                     found = v
@@ -8148,6 +8528,1688 @@ internal object Island {
             }
             try { walk(box, 0) } catch (_: Throwable) {}
             return found
+        }
+
+        /** v1.7.2-test34 读取系统当前选中的锁屏时钟样式编号（如 keyguard_clock_style_3 -> 3） */
+        private fun refreshClockStyleId(force: Boolean = false): Int {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (!force && now - lastClockStyleReadAt < 800L) return currentClockStyleId
+            lastClockStyleReadAt = now
+            var id = 0
+            try {
+                val paths = listOf(
+                    "/data/themes/0/lockscreen/clock/keyguard_clock_style.json",
+                    "/data/themes/0/wallpaper/keyguard_clock_style.json"
+                )
+                val re = Regex("\"selectStyleName\"\\s*:\\s*\"keyguard_clock_style_(\\d+)\"")
+                for (p in paths) {
+                    try {
+                        val f = java.io.File(p)
+                        if (!f.exists() || !f.canRead()) continue
+                        val m = re.find(f.readText()) ?: continue
+                        id = m.groupValues[1].toIntOrNull() ?: 0
+                        if (id > 0) break
+                    } catch (_: Throwable) {}
+                }
+            } catch (_: Throwable) {}
+            if (id != currentClockStyleId) {
+                LockIslandHook.diag("live: clock style id $currentClockStyleId -> $id")
+                currentClockStyleId = id
+            }
+            return currentClockStyleId
+        }
+
+        /** v1.7.2-test30 新拆分式时钟：时钟数字由 SimpleHourWidget/SimpleMinuteWidget/SimpleSeparatorWidget 组成 */
+        private fun findSplitClockDigitViews(box: View): List<View> {
+            val found = ArrayList<View>()
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                val cls = v.javaClass.name
+                val isSplitClock = cls.contains("SimpleHourWidget") || cls.contains("SimpleMinuteWidget") ||
+                    cls.contains("SimpleSeparatorWidget")
+                if (isSplitClock) {
+                    if (v.width > 0 && v.height > 0) found.add(v)
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(box, 0) } catch (_: Throwable) {}
+            return found
+        }
+
+        private fun collectClockTextViews(root: View): List<android.widget.TextView> {
+            val out = ArrayList<android.widget.TextView>()
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                if (v is android.widget.TextView && !v.text.isNullOrBlank() && v.width > 0 && v.height > 0) {
+                    out.add(v)
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(root, 0) } catch (_: Throwable) {}
+            return out
+        }
+
+        private fun withClockHght(setting: String?, hght: Float): String {
+            val base = setting?.takeIf { it.isNotBlank() } ?: "'wght' 600"
+            val re = Regex("'HGHT'\\s*-?[0-9.]+")
+            return if (re.containsMatchIn(base)) re.replace(base, "'HGHT' $hght")
+            else "$base, 'HGHT' $hght"
+        }
+
+        /** 应用系统字体 HGHT 可变轴（不是 View 的 scaleX 拉伸），让样式2/3保持字体设计比例变为宽体；恢复时写回原始 variation 设置 */
+        private fun applyClockWideAxis(roots: List<View>, hght: Float = CLOCK_WIDE_HGHT): Boolean {
+            val targets = ArrayList<android.widget.TextView>()
+            for (r in roots) for (tv in collectClockTextViews(r)) if (targets.none { it === tv }) targets.add(tv)
+            if (targets.isEmpty()) return false
+            val same = targets.size == clockWideAxisViews.size && targets.all { t -> clockWideAxisViews.any { it === t } } && clockWideAxisAppliedHght == hght
+            if (same && clockWideAxisApplied) {
+                val stillHasAxis = targets.all { tv ->
+                    try { tv.fontVariationSettings?.contains("'HGHT' $hght") == true } catch (_: Throwable) { false }
+                }
+                if (stillHasAxis) return false
+                // v1.7.2-test77 同一批 TextView 仍被系统刷新重写了 fontVariation 时，只补写 HGHT 轴并按冻结尺寸重排，
+                // 不走 unfreeze/restore 整轮布局抖动（之前每次 tick 都 restore+apply 会让展开/切页动画发卡）
+                val keepDesired = clockWideAxisDesired
+                for (tv in targets) {
+                    try {
+                        tv.fontVariationSettings = withClockHght(clockWideAxisOriginals[tv], hght)
+                        tv.requestLayout()
+                    } catch (_: Throwable) {}
+                }
+                for (r in roots) {
+                    try {
+                        if (r.width > 0 && r.height > 0) {
+                            val wSpec = View.MeasureSpec.makeMeasureSpec(r.width, View.MeasureSpec.EXACTLY)
+                            val hSpec = View.MeasureSpec.makeMeasureSpec(r.height, View.MeasureSpec.EXACTLY)
+                            r.measure(wSpec, hSpec)
+                            r.layout(r.left, r.top, r.right, r.bottom)
+                        }
+                    } catch (_: Throwable) {}
+                }
+                clockWideAxisDesired = keepDesired
+                LockIslandHook.diag("live: clock wide axis re-apply HGHT=$hght n=${targets.size}")
+                return true
+            }
+            val keepDesired = clockWideAxisDesired
+            if (clockWideAxisViews.isNotEmpty()) restoreClockWideAxis()
+            // restoreClockWideAxis 会把 desired 置 false；调用方（positionLiveCard）已声明需要宽体轴时必须保留
+            if (keepDesired) clockWideAxisDesired = true
+            // v1.7.2-test41 冻结根控件和数字 TextView 的布局尺寸并同步重排，避免 HGHT 字体轴让系统下一帧重新居中导致时钟先弹到日期区再回弹
+            val freezeViews = LinkedHashSet<View>()
+            for (r in roots) {
+                freezeViews.add(r)
+                for (tv in targets) {
+                    var p: View? = tv
+                    while (p != null) {
+                        if (p === r) { freezeViews.add(p); break }
+                        p = p.parent as? View
+                    }
+                }
+            }
+            for (v in freezeViews) {
+                try {
+                    val lp = v.layoutParams ?: continue
+                    if (v.width > 0 && v.height > 0 && !clockWideAxisFrozenLps.containsKey(v)) {
+                        clockWideAxisFrozenLps[v] = lp.width to lp.height
+                        lp.width = v.width
+                        lp.height = v.height
+                        v.layoutParams = lp
+                    }
+                } catch (_: Throwable) {}
+            }
+            for (tv in targets) {
+                try {
+                    val orig = tv.fontVariationSettings
+                    clockWideAxisOriginals[tv] = orig
+                    clockWideAxisViews.add(tv)
+                    tv.fontVariationSettings = withClockHght(orig, hght)
+                } catch (_: Throwable) {}
+            }
+            // 立刻按冻结后的原尺寸重排，让 TextView 的 baseline / layout 与新的 HGHT 字形同帧生效
+            for (r in roots) {
+                try {
+                    if (r.width > 0 && r.height > 0) {
+                        val wSpec = View.MeasureSpec.makeMeasureSpec(r.width, View.MeasureSpec.EXACTLY)
+                        val hSpec = View.MeasureSpec.makeMeasureSpec(r.height, View.MeasureSpec.EXACTLY)
+                        r.measure(wSpec, hSpec)
+                        r.layout(r.left, r.top, r.right, r.bottom)
+                    }
+                } catch (_: Throwable) {}
+            }
+            clockWideAxisApplied = clockWideAxisViews.isNotEmpty()
+            clockWideAxisAppliedHght = hght
+            val sample = try { clockWideAxisViews.firstOrNull()?.fontVariationSettings } catch (_: Throwable) { null }
+            LockIslandHook.diag("live: clock wide axis HGHT=$hght n=${clockWideAxisViews.size} setting=$sample")
+            return false
+        }
+
+        private fun restoreClockWideAxis() {
+            clockWideAxisDesired = false
+            removeGroup2ClockOverlay()
+            restoreStyle12Typeface()
+            restoreGroup2ClockColon()
+            group2PlanPanel = null
+            group2PlanPanelW = 0
+            group2PlanDockTop = Float.NaN
+            if (clockWideAxisViews.isEmpty()) { clockWideAxisFrozenLps.clear(); clockWideAxisApplied = false; return }
+            for ((v, wh) in clockWideAxisFrozenLps) {
+                try {
+                    val lp = v.layoutParams ?: continue
+                    lp.width = wh.first
+                    lp.height = wh.second
+                    v.layoutParams = lp
+                } catch (_: Throwable) {}
+            }
+            clockWideAxisFrozenLps.clear()
+            for (tv in clockWideAxisViews) {
+                try {
+                    val o = clockWideAxisOriginals[tv]
+                    if (o == null) tv.fontVariationSettings = null else tv.fontVariationSettings = o
+                    tv.requestLayout()
+                } catch (_: Throwable) {}
+            }
+            clockWideAxisViews.clear()
+            clockWideAxisOriginals.clear()
+            clockWideAxisApplied = false
+            clockWideAxisAppliedHght = 0f
+            LockIslandHook.diag("live: clock wide axis restore")
+        }
+
+        private fun group2DigitsFromRoles(roles: List<Pair<View, String>>): String {
+            val sb = StringBuilder()
+            for ((v, kind) in roles) {
+                if (kind == "sep") continue
+                val txt = collectClockTextViews(v).firstOrNull()?.text?.toString() ?: continue
+                for (c in txt) if (c.isDigit()) sb.append(c)
+            }
+            return sb.toString()
+        }
+
+        private val clockMatFieldNames = arrayOf("isGradient", "mFontStartColor", "mFontEndColor", "mBlurValue", "mTxtColor")
+        private val clockMatFieldCache = java.util.concurrent.ConcurrentHashMap<Class<*>, Array<java.lang.reflect.Field?>>()
+
+        /** v1.7.2-test91 反射字段句柄按类缓存，避免每帧重复 XposedHelpers.findField 扫描 */
+        private fun clockMaterialFields(cls: Class<*>): Array<java.lang.reflect.Field?> =
+            clockMatFieldCache.getOrPut(cls) {
+                Array(clockMatFieldNames.size) { i ->
+                    try { XposedHelpers.findField(cls, clockMatFieldNames[i]) } catch (_: Throwable) { null }
+                }
+            }
+
+        /** v1.7.2-test65 5/6/9 号样式打开卡片：不修改原生时间控件，改用面板上的独立 HGHT 字体叠层绘制 2/3 组窄高时间 */
+        /** v1.7.2-test68 读取原生时钟的字体材质参数（GradientTextView 的渐变/模糊遮罩），便于叠层同步系统玻璃字材质 */
+        private fun clockMaterialDebug(src: View?): String {
+            if (src == null) return "null"
+            val sb = StringBuilder(src.javaClass.name).append(":{")
+            val fields = clockMaterialFields(src.javaClass)
+            for (i in clockMatFieldNames.indices) {
+                val n = clockMatFieldNames[i]
+                try {
+                    val f = fields[i] ?: continue
+                    sb.append(n).append("=").append(f.get(src)).append(" ")
+                } catch (_: Throwable) {}
+            }
+            if (src is android.widget.TextView) {
+                sb.append("color=").append(Integer.toHexString(src.currentTextColor))
+                sb.append(" paintAlpha=").append(src.paint.alpha)
+                sb.append(" style=").append(src.paint.style)
+                sb.append(" mask=").append(src.paint.maskFilter?.javaClass?.simpleName)
+                sb.append(" shader=").append(src.paint.shader?.javaClass?.simpleName)
+                sb.append(" strokeW=").append(src.paint.strokeWidth)
+            }
+            return sb.append("}").toString()
+        }
+
+        private fun createGradientClockTextView(panel: ViewGroup, sourceClass: Class<*>? = null): android.widget.TextView {
+            val candidates = ArrayList<Class<*>>()
+            if (sourceClass != null && android.widget.TextView::class.java.isAssignableFrom(sourceClass)) candidates.add(sourceClass)
+            for (n in listOf(
+                "com.hihonor.keyguardengine.clockplugin.widget.view.GradientTextView",
+                "com.hihonor.keyguard.widgetplugin.widget.view.GradientTextView"
+            )) {
+                try { candidates.add(XposedHelpers.findClass(n, panel.context.classLoader)) } catch (_: Throwable) {}
+            }
+            for (c in candidates) {
+                try {
+                    val tv = try {
+                        c.getDeclaredConstructor(android.content.Context::class.java).apply { isAccessible = true }.newInstance(panel.context) as android.widget.TextView
+                    } catch (_: Throwable) {
+                        c.getDeclaredConstructor(android.content.Context::class.java, android.util.AttributeSet::class.java)
+                            .apply { isAccessible = true }.newInstance(panel.context, null) as android.widget.TextView
+                    }
+                    try { XposedHelpers.callMethod(tv, "setHorizontallyScrolling", false) } catch (_: Throwable) {}
+                    return tv
+                } catch (_: Throwable) {}
+            }
+            return android.widget.TextView(panel.context)
+        }
+
+        /** v1.7.2-test70 叠层时间不再走旧 TextBlur；复制原生渐变/alpha 后由 keyguardengine BlurManager 下发 HnMaterial 液态玻璃 */
+        private fun applyNativeClockMaterial(tv: android.widget.TextView, src: View?, sourceColor: Int): String {
+            var result = "cls=${tv.javaClass.simpleName}"
+            try { tv.setTextColor(sourceColor) } catch (_: Throwable) {}
+            try { if (src is android.widget.TextView) tv.paint.alpha = src.paint.alpha } catch (_: Throwable) {}
+            var isGradient = false
+            try {
+                if (src != null) {
+                    isGradient = XposedHelpers.getBooleanField(src, "isGradient")
+                    val sc = XposedHelpers.getIntField(src, "mFontStartColor")
+                    val ec = XposedHelpers.getIntField(src, "mFontEndColor")
+                    val blurValue = XposedHelpers.getFloatField(src, "mBlurValue")
+                    XposedHelpers.setBooleanField(tv, "isGradient", isGradient)
+                    XposedHelpers.setIntField(tv, "mFontStartColor", sc)
+                    XposedHelpers.setIntField(tv, "mFontEndColor", ec)
+                    XposedHelpers.setFloatField(tv, "mBlurValue", blurValue)
+                }
+            } catch (_: Throwable) {}
+            return result
+        }
+
+        private fun clearOverlayHnMaterial(v: View) {
+            try {
+                val cl = Class.forName("com.hihonor.android.graphics.material.HnMaterialManager", false, v.context.classLoader)
+                for (m in cl.declaredMethods) {
+                    if (m.name == "setHnMaterial" && m.parameterCount == 3 && View::class.java.isAssignableFrom(m.parameterTypes[0])) {
+                        m.isAccessible = true
+                        m.invoke(null, v, null, null)
+                        break
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        /** v1.7.2-test70 复用原生时钟的 BlurManager 链路给叠层应用 HnMaterial 液态玻璃（不依赖旧 GradientTextView.isGradient） */
+        private fun resolveClockBlur(cl: ClassLoader): Pair<Any?, Any?> {
+            var provider = Island.nativeClockBlurProviderRef
+            var state = Island.nativeClockBlurStateRef
+            try {
+                val mgrCls = XposedHelpers.findClass("kge027.a", cl)
+                val mgr = XposedHelpers.callStaticMethod(mgrCls, "c")
+                if (mgr != null) {
+                    if (state == null) state = try { XposedHelpers.getObjectField(mgr, "b") } catch (_: Throwable) { null }
+                    if (provider == null) {
+                        val list = try { XposedHelpers.getObjectField(mgr, "c") as? List<*> } catch (_: Throwable) { null }
+                        val sb = StringBuilder("service state=${state != null} list=${list?.size ?: -1}")
+                        if (list != null) {
+                            for (item in list) {
+                                if (item == null || java.lang.reflect.Proxy.isProxyClass(item.javaClass)) continue
+                                val need = try { XposedHelpers.callMethod(item, "isNeedBlur") as? Boolean } catch (_: Throwable) { null }
+                                val vtObj = try { XposedHelpers.callMethod(item, "getViewType") } catch (_: Throwable) { null }
+                                val vtFirst = try { vtObj?.let { XposedHelpers.callMethod(it, "getFirst") } } catch (_: Throwable) { null }
+                                val vtSecond = try { vtObj?.let { XposedHelpers.callMethod(it, "getSecond") } } catch (_: Throwable) { null }
+                                sb.append(" | ${item.javaClass.name}:$vtFirst/$vtSecond/need=$need")
+                                if (provider == null && need == true && vtFirst?.toString() == "clock_view") provider = item
+                            }
+                        }
+                        val msg = sb.toString()
+                        if (group2GlassLastLog != msg) { group2GlassLastLog = msg; LockIslandHook.diag("live: group2 glass $msg") }
+                    }
+                }
+            } catch (t: Throwable) {
+                val msg = "resolve err ${t.javaClass.simpleName}:${t.message}"
+                if (group2GlassLastLog != msg) { group2GlassLastLog = msg; LockIslandHook.diag("live: group2 glass $msg") }
+            }
+            if (provider != null) Island.nativeClockBlurProviderRef = provider
+            if (state != null) Island.nativeClockBlurStateRef = state
+            return provider to state
+        }
+
+        private fun applyGroup2GlassIfPossible(v: View) {
+            if (v !== group2ClockOverlay) return
+            if (v.width <= 0 || v.height <= 0) return
+            val cl = v.context.classLoader
+            val (provider, state) = resolveClockBlur(cl)
+            if (provider == null || state == null) return
+            val key = "${System.identityHashCode(v)}|${System.identityHashCode(v.parent)}|${v.width}x${v.height}"
+            if (key == group2GlassAppliedKey) return
+            try {
+                val iface = Class.forName("com.hihonor.keyguardengine.viewrenderplugin.IViewDataProvider", false, cl)
+                val proxy = java.lang.reflect.Proxy.newProxyInstance(cl, arrayOf(iface), object : java.lang.reflect.InvocationHandler {
+                    override fun invoke(proxyObj: Any?, method: java.lang.reflect.Method, args: Array<out Any?>?): Any? {
+                        return when (method.name) {
+                            "getBlueViewList" -> listOf(v)
+                            "isNeedBlur" -> true
+                            "onBlurApplied", "onColorUpdated" -> null
+                            "toString" -> "HonorLiveGroup2GlassProxy"
+                            "hashCode" -> System.identityHashCode(proxyObj)
+                            "equals" -> proxyObj === args?.getOrNull(0)
+                            else -> try {
+                                method.invoke(provider, *(args ?: emptyArray<Any?>()))
+                            } catch (t: java.lang.reflect.InvocationTargetException) {
+                                throw (t.targetException ?: t)
+                            }
+                        }
+                    }
+                })
+                val mgrCls = XposedHelpers.findClass("kge027.a", cl)
+                val mgr = XposedHelpers.callStaticMethod(mgrCls, "c") ?: return
+                XposedHelpers.callMethod(mgr, "a", proxy, state)
+                group2GlassAppliedKey = key
+                val msg = "applied cls=${v.javaClass.name} ${v.width}x${v.height} provider=${provider.javaClass.simpleName}"
+                group2GlassLastLog = msg
+                LockIslandHook.diag("live: group2 glass $msg")
+            } catch (t: Throwable) {
+                val msg = "err ${t.javaClass.simpleName}:${t.message}"
+                if (group2GlassLastLog != msg) { group2GlassLastLog = msg; LockIslandHook.diag("live: group2 glass $msg") }
+            }
+        }
+
+        private fun scheduleGroup2Glass(v: android.widget.TextView) {
+            v.post { applyGroup2GlassIfPossible(v) }
+        }
+
+        private fun showGroup2ClockOverlay(panel: ViewGroup, panelW: Int, digits: String, sourceColor: Int, sourceViews: List<View>, rowTop: Float, availH: Float, maxW: Float, bigCard: Boolean, materialSource: View? = null) {
+            if (digits.length < 3) return
+            var tv = group2ClockOverlay
+            val wantedClass = materialSource?.javaClass
+            val shouldUpgradeClass = wantedClass != null && tv != null && tv.javaClass != wantedClass && group2OverlayTriedClass !== wantedClass
+            // v1.7.2-test74 原生 GradientTextView 构造时可能包装 Context，不能用 tv.context !== panel.context 判断重建，
+            // 否则每次布局都会重建叠层并重新下发 HnMaterial，导致时间玻璃/原生来回闪动，甚至拖垮通知中心玻璃。
+            if (tv == null || shouldUpgradeClass) {
+                try { (tv?.parent as? ViewGroup)?.removeView(tv) } catch (_: Throwable) {}
+                try { if (tv != null) clearOverlayHnMaterial(tv) } catch (_: Throwable) {}
+                group2OverlayTriedClass = wantedClass
+                tv = createGradientClockTextView(panel, wantedClass).apply {
+                    includeFontPadding = false
+                    setSingleLine(true)
+                    gravity = android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL
+                    setPadding(0, 0, 0, 0)
+                    alpha = 1f
+                    isClickable = false
+                    isFocusable = false
+                    isEnabled = true
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    addOnLayoutChangeListener { view, l, t, r, b, _ol, _ot, _orr, _ob ->
+                        if (view === group2ClockOverlay && r - l > 0 && b - t > 0) {
+                            view.post { applyGroup2GlassIfPossible(view) }
+                        }
+                    }
+                }
+                group2ClockOverlay = tv
+                group2GlassAppliedKey = ""
+                group2GlassLastLog = ""
+            }
+            try {
+                val matDebug = clockMaterialDebug(materialSource)
+                val sig = "$digits|$bigCard|$panelW|${rowTop.toInt()}|${availH.toInt()}|${maxW.toInt()}|${panel.hashCode()}|$matDebug|${Integer.toHexString(sourceColor)}"
+                if (sig == lastGroup2OverlaySig && tv.parent === panel && tv.text?.toString() == digits) {
+                    scheduleGroup2Glass(tv)
+                    return
+                }
+                val miss = "sigEq=${sig == lastGroup2OverlaySig} parentEq=${tv.parent === panel} textEq=${tv.text?.toString() == digits} tv=${System.identityHashCode(tv)} parent=${System.identityHashCode(tv.parent)} panel=${System.identityHashCode(panel)} sig=${sig.take(80)}"
+                if (miss != lastGroup2OverlayMissLog) {
+                    lastGroup2OverlayMissLog = miss
+                    LockIslandHook.diag("live: group2 overlay-miss $miss")
+                }
+                lastGroup2OverlaySig = sig
+                if (tv.parent !== panel) {
+                    (tv.parent as? ViewGroup)?.removeView(tv)
+                    val lp = FrameLayout.LayoutParams(panelW, FrameLayout.LayoutParams.WRAP_CONTENT)
+                    lp.leftMargin = 0
+                    lp.topMargin = rowTop.toInt()
+                    panel.addView(tv, lp)
+                }
+                val smallHght = 200f
+                val varSetting = if (bigCard) "'wght' 800, 'HGHT' $CLOCK_WIDE_HGHT" else "'wght' 800, 'HGHT' $smallHght"
+                val tf = android.graphics.Typeface.Builder(java.io.File("/system/fonts/HonorDigits_Long.ttf"))
+                    .setFontVariationSettings(varSetting)
+                    .build()
+                tv.typeface = tf
+                tv.fontVariationSettings = varSetting
+                if (tv.text?.toString() != digits) tv.text = digits
+                // v1.7.2-test66 用 TextView 自身 Paint 量字形（独立 Paint 对自定义 HGHT 轴不生效），大卡片按宽体比例、小卡片用 HGHT200
+                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 400f)
+                tv.measure(View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                val rc = android.graphics.Rect()
+                tv.paint.getTextBounds(digits, 0, digits.length, rc)
+                val gw = rc.width().coerceAtLeast(1).toFloat()
+                val gh = rc.height().coerceAtLeast(1).toFloat()
+                var size = 400f * minOf(maxW / gw, availH / gh)
+                size = size.coerceIn(20f, 900f)
+                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size)
+                tv.measure(View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+                val mh = tv.measuredHeight.coerceAtLeast(1)
+                val fsize = size / 400f
+                val inkH = gh * fsize
+                val lp = tv.layoutParams as? FrameLayout.LayoutParams
+                if (lp != null) {
+                    lp.width = panelW
+                    lp.height = mh
+                    lp.leftMargin = 0
+                    lp.topMargin = 0
+                    tv.layoutParams = lp
+                }
+                tv.layout(0, 0, panelW, mh)
+                // v1.7.2-test67 TextView 在 HGHT 大轴下实测行高远大于字形墨迹，不能按高度居中估算；按实际 baseline + 字形 top 定位墨迹顶边
+                val baselineY = try {
+                    val lb = tv.layout?.getLineBaseline(0) ?: -1
+                    if (lb >= 0) lb.toFloat() else tv.baseline.toFloat()
+                } catch (_: Throwable) { tv.baseline.toFloat() }
+                val inkTopInView = baselineY + rc.top * fsize
+                val inkBottomInView = baselineY + rc.bottom * fsize
+                val topMargin = (rowTop - inkTopInView).toInt()
+                val lp2 = tv.layoutParams as? FrameLayout.LayoutParams
+                if (lp2 != null) {
+                    lp2.width = panelW
+                    lp2.height = mh
+                    lp2.leftMargin = 0
+                    lp2.topMargin = topMargin
+                    tv.layoutParams = lp2
+                }
+                // v1.7.2-test68 同步原生 2/3 组时钟的玻璃字体材质（渐变 + 模糊遮罩 + TextBlur），不再手写实心淡紫渐变
+                val matResult = applyNativeClockMaterial(tv, materialSource, sourceColor)
+                tv.visibility = View.VISIBLE
+                tv.alpha = 1f
+                scheduleGroup2Glass(tv)
+                for (sv in sourceViews) {
+                    if (!group2OverlayHidden.containsKey(sv)) {
+                        val transitionNow = currentClockStyleId in GROUP2_SWITCH_STYLES &&
+                            SystemClock.elapsedRealtime() < group2ClockAdaptSuppressUntil
+                        group2OverlayHidden[sv] = if (transitionNow) 1f else sv.alpha
+                    }
+                    try { sv.alpha = 0f; sv.visibility = View.VISIBLE } catch (_: Throwable) {}
+                }
+                group2OverlaySourceRoles = emptyList()
+                LockIslandHook.diag("live: group2 overlay digits=$digits big=$bigCard hght=${if (bigCard) CLOCK_WIDE_HGHT else smallHght} size=${size.toInt()} h=$mh inkH=${inkH.toInt()} top=${topMargin} rowTop=${rowTop.toInt()} avail=${availH.toInt()} maxW=${maxW.toInt()} baseline=${baselineY.toInt()} inkView=${inkTopInView.toInt()}..${inkBottomInView.toInt()} mat=$matDebug apply=$matResult")
+            } catch (_: Throwable) {}
+        }
+
+        private fun removeGroup2ClockOverlay() {
+            if (group2ClockOverlay != null) {
+                val caller = try {
+                    Throwable().stackTrace.firstOrNull { it.className.contains("LockIslandHook") && it.methodName != "removeGroup2ClockOverlay" }?.methodName
+                } catch (_: Throwable) { null }
+                LockIslandHook.diag("live: group2 overlay removed caller=$caller")
+            }
+            try {
+                group2ClockOverlay?.let { clearOverlayHnMaterial(it) }
+                (group2ClockOverlay?.parent as? ViewGroup)?.removeView(group2ClockOverlay)
+            } catch (_: Throwable) {}
+            group2ClockOverlay = null
+            lastGroup2OverlaySig = ""
+            group2GlassAppliedKey = ""
+            group2GlassLastLog = ""
+            group2OverlayTriedClass = null
+            for ((v, a) in group2OverlayHidden) {
+                try { v.alpha = a; v.visibility = View.VISIBLE } catch (_: Throwable) {}
+            }
+            group2OverlayHidden.clear()
+            group2OverlaySourceRoles = emptyList()
+        }
+
+        /** v1.7.2-test64 5/6/9 号样式切 2/3 组时直接用 HonorDigits_Long 构造带 HGHT 的 Typeface；style_14 原生字体不含 HGHT，单改 fontVariationSettings 无效 */
+        private fun applyGroup2ClockTypeface(roots: List<View>, hght: Float) {
+            val targets = ArrayList<android.widget.TextView>()
+            for (r in roots) for (tv in collectClockTextViews(r)) if (targets.none { it === tv }) targets.add(tv)
+            if (targets.isEmpty()) return
+            if (style12TypefaceOriginals.isNotEmpty() && clockWideAxisAppliedHght > 0f && clockWideAxisAppliedHght != hght) {
+                restoreStyle12Typeface()
+            }
+            val freezeViews = LinkedHashSet<View>()
+            for (r in roots) {
+                freezeViews.add(r)
+                for (tv in targets) {
+                    var p: View? = tv
+                    while (p != null) {
+                        freezeViews.add(p)
+                        if (p === r) break
+                        p = p.parent as? View
+                    }
+                }
+            }
+            for (v in freezeViews) {
+                try {
+                    val lp = v.layoutParams ?: continue
+                    if (v.width > 0 && v.height > 0 && !clockWideAxisFrozenLps.containsKey(v)) {
+                        clockWideAxisFrozenLps[v] = lp.width to lp.height
+                        lp.width = v.width
+                        lp.height = v.height
+                        v.layoutParams = lp
+                    }
+                } catch (_: Throwable) {}
+            }
+            applyStyle12Typeface(roots, hght)
+            clockWideAxisApplied = true
+            clockWideAxisAppliedHght = hght
+            LockIslandHook.diag("live: group2 clock typeface HGHT=$hght n=${targets.size}")
+        }
+
+        /** style_14 的 TimeMinuteWidget 自带冒号；2/3 组样式是纯 HHMM，临时去掉冒号并记录原文以便恢复 */
+        private fun stripGroup2ClockColon(roots: List<View>) {
+            for (r in roots) {
+                for (tv in collectClockTextViews(r)) {
+                    val s = tv.text?.toString() ?: continue
+                    if (s.contains(":") || s.contains("：")) {
+                        try {
+                            if (!group2TimeTextOriginals.containsKey(tv)) group2TimeTextOriginals[tv] = s
+                            val compact = s.replace(":", "").replace("：", "")
+                            if (tv.text.toString() != compact) tv.text = compact
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }
+
+        private fun restoreGroup2ClockColon() {
+            if (group2TimeTextOriginals.isEmpty()) return
+            for ((tv, orig) in group2TimeTextOriginals) {
+                try {
+                    if (tv.text?.toString() != orig) {
+                        tv.text = orig
+                        tv.requestLayout()
+                    }
+                } catch (_: Throwable) {}
+            }
+            group2TimeTextOriginals.clear()
+        }
+
+        /** v1.7.2-test51 style_12 可变字体轴：直接用 Typeface.Builder 从字体文件构造带 HGHT 的 Typeface（TextView.setFontVariationSettings 对自定义字体可能不生效） */
+        private fun applyStyle12Typeface(roots: List<View>, hght: Float) {
+            val targets = ArrayList<android.widget.TextView>()
+            for (r in roots) for (tv in collectClockTextViews(r)) if (targets.none { it === tv }) targets.add(tv)
+            if (targets.isEmpty()) return
+            var tf: android.graphics.Typeface? = null
+            try {
+                tf = android.graphics.Typeface.Builder(java.io.File("/system/fonts/HonorDigits_Long.ttf"))
+                    .setFontVariationSettings("'wght' 800, 'HGHT' $hght")
+                    .build()
+            } catch (_: Throwable) {}
+            if (tf == null) {
+                try {
+                    for (tv in targets) {
+                        if (!style12TypefaceOriginals.containsKey(tv)) style12TypefaceOriginals[tv] = tv.typeface
+                        tv.fontVariationSettings = "'wght' 800, 'HGHT' $hght"
+                    }
+                } catch (_: Throwable) {}
+                return
+            }
+            for (tv in targets) {
+                try {
+                    if (!style12TypefaceOriginals.containsKey(tv)) style12TypefaceOriginals[tv] = tv.typeface
+                    tv.typeface = tf
+                } catch (_: Throwable) {}
+            }
+            for (r in roots) {
+                try {
+                    if (r.width > 0 && r.height > 0) {
+                        val wSpec = View.MeasureSpec.makeMeasureSpec(r.width, View.MeasureSpec.EXACTLY)
+                        val hSpec = View.MeasureSpec.makeMeasureSpec(r.height, View.MeasureSpec.EXACTLY)
+                        r.measure(wSpec, hSpec)
+                        r.layout(r.left, r.top, r.right, r.bottom)
+                    }
+                } catch (_: Throwable) {}
+            }
+            LockIslandHook.diag("live: style12 typeface HGHT=$hght n=${targets.size} tf=${tf.javaClass.simpleName}")
+        }
+
+        private fun restoreStyle12Typeface() {
+            if (style12TypefaceOriginals.isEmpty()) return
+            for ((tv, orig) in style12TypefaceOriginals) {
+                try {
+                    tv.typeface = orig
+                    tv.requestLayout()
+                } catch (_: Throwable) {}
+            }
+            style12TypefaceOriginals.clear()
+            LockIslandHook.diag("live: style12 typeface restore")
+        }
+
+        private fun clockViewLayoutPosInPanel(v: View, panel: View): Pair<Float, Float>? {
+            var x = 0f
+            var y = 0f
+            var cur: View? = v
+            while (cur != null) {
+                if (cur === panel) return x to y
+                x += cur.left
+                y += cur.top
+                cur = cur.parent as? View
+            }
+            return null
+        }
+
+        private fun clockViewsLayoutRectInPanel(views: List<View>, panel: View): android.graphics.RectF {
+            val out = android.graphics.RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            for (v in views) {
+                val pos = clockViewLayoutPosInPanel(v, panel) ?: continue
+                if (v.width <= 0 || v.height <= 0) continue
+                out.left = minOf(out.left, pos.first)
+                out.top = minOf(out.top, pos.second)
+                out.right = maxOf(out.right, pos.first + v.width)
+                out.bottom = maxOf(out.bottom, pos.second + v.height)
+            }
+            return out
+        }
+
+        /** v1.7.2-test36 计算时钟实际字形（Paint ink bounds）在 panel 中的位置，去掉 TextView 字体上下留白 */
+        private fun clockTextInkRectInPanel(root: View, panel: View): android.graphics.RectF? {
+            val out = android.graphics.RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            val tmp = android.graphics.Rect()
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                if (v is android.widget.TextView && !v.text.isNullOrBlank() && v.width > 0 && v.height > 0) {
+                    val pos = clockViewLayoutPosInPanel(v, panel)
+                    if (pos != null) {
+                        val str = v.text.toString()
+                        try { v.paint.getTextBounds(str, 0, str.length, tmp) } catch (_: Throwable) { tmp.set(0, 0, v.width, v.height) }
+                        var baseline = v.baseline.toFloat()
+                        if (baseline <= 0f) {
+                            val lay = v.layout
+                            if (lay != null && lay.lineCount > 0) baseline = lay.getLineBaseline(0).toFloat()
+                        }
+                        if (baseline <= 0f) baseline = v.height / 2f
+                        val inkTop = pos.second + baseline + tmp.top
+                        val inkBottom = pos.second + baseline + tmp.bottom
+                        if (inkBottom > inkTop) {
+                            // 水平方向用 TextView 区域即可，仅做宽度兜底
+                            val textW = try { v.paint.measureText(str) } catch (_: Throwable) { v.width.toFloat() }
+                            val left = pos.first + ((v.width - textW) / 2f).coerceAtLeast(0f)
+                            out.left = minOf(out.left, left)
+                            out.top = minOf(out.top, inkTop)
+                            out.right = maxOf(out.right, left + textW)
+                            out.bottom = maxOf(out.bottom, inkBottom)
+                        }
+                    }
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(root, 0) } catch (_: Throwable) {}
+            return if (out.right > out.left && out.bottom > out.top) out else null
+        }
+
+        /** v1.7.2-test36 多个拆分数字控件的联合字形区域 */
+        private fun clockViewsInkRectInPanel(views: List<View>, panel: View): android.graphics.RectF? {
+            val out = android.graphics.RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            for (v in views) {
+                val r = clockTextInkRectInPanel(v, panel) ?: continue
+                out.left = minOf(out.left, r.left)
+                out.top = minOf(out.top, r.top)
+                out.right = maxOf(out.right, r.right)
+                out.bottom = maxOf(out.bottom, r.bottom)
+            }
+            return if (out.right > out.left && out.bottom > out.top) out else null
+        }
+
+        private fun sameClockViewList(a: List<View>, b: List<View>): Boolean {
+            if (a.size != b.size) return false
+            for (v in a) if (b.none { it === v }) return false
+            return true
+        }
+
+        private fun snapshotSplitClockViews(views: List<View>, panel: View) {
+            clockSplitViews = ArrayList(views)
+            clockSplitOrig.clear()
+            val rect = clockViewsLayoutRectInPanel(views, panel)
+            clockSplitPivotX = (rect.left + rect.right) / 2f
+            clockSplitPivotY = rect.top
+            for (v in views) {
+                // v1.7.2-test77 第2组原生拆分时钟的自然态固定为 1/1/0/0/alpha1。
+                // 不能把“首次看到时的当前变换”当基线：从原生媒体页退回收起过渡、或系统正在播放时钟切换动画时，
+                // 首次快照可能采到系统半程 scale/translation，收起后就会把时钟“恢复”回那个卡住的状态。
+                val o = SplitClockOrig(1f, 1f, 0f, 0f, 1f, v.width / 2f, v.height / 2f)
+                clockSplitNatural[v] = o
+                clockSplitOrig[v] = o
+            }
+        }
+
+        private fun restoreSplitClock(animate: Boolean, reason: String) {
+            if (clockSplitViews.isEmpty()) return
+            // v1.7.2-test86 第2组展开/收起全链路直接复位，不播缩放+位移恢复动画
+            val effAnimate = animate && currentClockStyleId !in CLOCK_GROUP2
+            val views = ArrayList(clockSplitViews)
+            val origs = HashMap(clockSplitOrig)
+            clockSplitViews.clear()
+            clockSplitOrig.clear()
+            restoreClockWideAxis()
+            clockSplitApplied = false
+            clockSplitScaleApplied = 1f
+            clockSplitScaleXApplied = 1f
+            clockSplitShiftApplied = 0f
+            lastSplitClockLog = ""
+            clockCompactApplied = false
+            clockCompactScaleApplied = 1f
+            clockCompactScaleXApplied = 1f
+            clockCompactShiftApplied = 0f
+            lastClockAppliedScale = 1f
+            lastClockAppliedShift = 0f
+            for (v in views) {
+                val o = origs[v] ?: SplitClockOrig(1f, 1f, 0f, 0f, 1f, v.width / 2f, v.height / 2f)
+                try {
+                    v.animate().cancel()
+                    if (v.parent == null) continue
+                    if (effAnimate && v.isAttachedToWindow) {
+                        v.animate().scaleX(o.sx).scaleY(o.sy).translationX(o.tx).translationY(o.ty).alpha(o.alpha)
+                            .setDuration(280L).setInterpolator(islandSpringSettle)
+                            .withEndAction {
+                                if (!clockSplitApplied && clockSplitViews.isEmpty()) {
+                                    try {
+                                        // v1.7.2-test77 动画若被系统重排/时钟刷新打断，落点仍强制回自然态，避免停在半程缩放的卡住状态
+                                        if (Math.abs(v.scaleX - 1f) > 0.002f || Math.abs(v.scaleY - 1f) > 0.002f ||
+                                            Math.abs(v.translationX) > 0.5f || Math.abs(v.translationY) > 0.5f || v.alpha < 0.99f) {
+                                            LockIslandHook.diag("live: split clock restore-end fixup bad=${v.scaleX}/${v.scaleY}/${v.translationY}/${v.alpha}")
+                                            v.scaleX = 1f
+                                            v.scaleY = 1f
+                                            v.translationX = 0f
+                                            v.translationY = 0f
+                                            v.alpha = 1f
+                                        }
+                                        v.pivotX = o.pivotX
+                                        v.pivotY = o.pivotY
+                                    } catch (_: Throwable) {}
+                                }
+                            }.start()
+                    } else {
+                        v.scaleX = o.sx
+                        v.scaleY = o.sy
+                        v.translationX = o.tx
+                        v.translationY = o.ty
+                        v.alpha = o.alpha
+                        v.pivotX = o.pivotX
+                        v.pivotY = o.pivotY
+                    }
+                } catch (_: Throwable) {}
+            }
+            LockIslandHook.diag("live: split clock restore ($reason) n=${views.size} animate=$effAnimate")
+        }
+
+        /** v1.7.2-test77 第2组拆分时钟兜底硬复位：无论之前的状态表是否清空，直接把可见拆分时钟还原为自然变换 */
+        private fun resetSplitClockViewsHard(views: List<View>, reason: String) {
+            var fixed = 0
+            for (v in views) {
+                try {
+                    v.animate().cancel()
+                    if (Math.abs(v.scaleX - 1f) > 0.002f || Math.abs(v.scaleY - 1f) > 0.002f ||
+                        Math.abs(v.translationX) > 0.5f || Math.abs(v.translationY) > 0.5f || v.alpha < 0.99f) fixed++
+                    v.scaleX = 1f
+                    v.scaleY = 1f
+                    v.translationX = 0f
+                    v.translationY = 0f
+                    v.alpha = 1f
+                } catch (_: Throwable) {}
+            }
+            clockSplitViews.clear()
+            clockSplitOrig.clear()
+            clockSplitApplied = false
+            clockSplitScaleApplied = 1f
+            clockSplitScaleXApplied = 1f
+            clockSplitShiftApplied = 0f
+            clockCompactApplied = false
+            clockCompactScaleApplied = 1f
+            clockCompactScaleXApplied = 1f
+            clockCompactShiftApplied = 0f
+            lastClockAppliedScale = 1f
+            lastClockAppliedShift = 0f
+            lastSplitClockLog = ""
+            LockIslandHook.diag("live: split clock hard reset ($reason) n=${views.size} fixed=$fixed")
+        }
+
+        private fun splitClockViewBad(v: View): Boolean =
+            Math.abs(v.scaleX - 1f) > 0.004f || Math.abs(v.scaleY - 1f) > 0.004f ||
+                Math.abs(v.translationX) > 0.8f || Math.abs(v.translationY) > 0.8f || v.alpha < 0.98f
+
+        /** v1.7.2-test44 除默认组和2/3组以外的多行/多块时钟样式（12/14/15/6/2）：统一保留原文案并重排为“日期一行 + 宽体时间一行” */
+        private fun isCustomClockStyle(id: Int): Boolean =
+            id > 0 && id !in CLOCK_DEFAULT_GROUP && id !in CLOCK_GROUP2
+
+        private fun findClockRoleViews(root: View): List<ClockRoleView> {
+            val out = ArrayList<ClockRoleView>()
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                val name = v.javaClass.simpleName
+                val kind = when {
+                    name.contains("TimeMinuteWidget") -> "time"
+                    name.contains("SimpleHourWidget") -> "hour"
+                    name.contains("SimpleMinuteWidget") -> "minute"
+                    name.contains("SimpleSeparatorWidget") -> "sep"
+                    name.contains("DateWeekDayWidget") -> "date"
+                    name.contains("SimpleDateWidget") -> "date"
+                    name.contains("SimpleWeekDayWidget") -> "weekday"
+                    name.contains("SimpleLunarWidget") -> "lunar"
+                    else -> ""
+                }
+                if (kind.isNotEmpty()) {
+                    if (v.width > 0 && v.height > 0) out.add(ClockRoleView(kind, v))
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(root, 0) } catch (_: Throwable) {}
+            return out
+        }
+
+        private fun collectClockRoleViews(box: View?, panel: View): List<ClockRoleView> {
+            val out = ArrayList<ClockRoleView>()
+            fun addAll(list: List<ClockRoleView>) {
+                for (r in list) if (out.none { it.view === r.view }) out.add(r)
+            }
+            if (box != null) addAll(findClockRoleViews(box))
+            val hasTime = out.any { it.kind == "hour" || it.kind == "minute" || it.kind == "time" }
+            val hasInfo = out.any { it.kind == "date" || it.kind == "weekday" || it.kind == "lunar" }
+            if (!hasTime || !hasInfo) addAll(findClockRoleViews(panel))
+            return out
+        }
+
+        /** 角色控件内文字实际字形区域（panel 坐标，忽略 scale/translation），处理 TextView 的左右对齐和 HGHT 变更后的字形 */
+        private fun clockRoleInkRect(root: View, panel: View): android.graphics.RectF? {
+            val out = android.graphics.RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            val tmp = android.graphics.Rect()
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                if (v is android.widget.TextView && !v.text.isNullOrBlank() && v.width > 0 && v.height > 0) {
+                    val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                    val str = v.text.toString()
+                    try { v.paint.getTextBounds(str, 0, str.length, tmp) } catch (_: Throwable) { tmp.set(0, 0, v.width, v.height) }
+                    var baseline = v.baseline.toFloat()
+                    val lay = v.layout
+                    if (baseline <= 0f && lay != null && lay.lineCount > 0) baseline = lay.getLineBaseline(0).toFloat()
+                    if (baseline <= 0f) baseline = v.height / 2f
+                    val textW = try { v.paint.measureText(str) } catch (_: Throwable) { v.width.toFloat() }
+                    val baseX = pos.first + v.compoundPaddingLeft
+                    val lineLeft = if (lay != null && lay.lineCount > 0) lay.getLineLeft(0) else {
+                        val innerW = (v.width - v.compoundPaddingLeft - v.compoundPaddingRight).coerceAtLeast(0)
+                        ((innerW - textW) / 2f).coerceAtLeast(0f)
+                    }
+                    val left = baseX + lineLeft
+                    val inkTop = pos.second + baseline + tmp.top
+                    val inkBottom = pos.second + baseline + tmp.bottom
+                    if (inkBottom > inkTop && textW > 0f) {
+                        out.left = minOf(out.left, left)
+                        out.top = minOf(out.top, inkTop)
+                        out.right = maxOf(out.right, left + textW)
+                        out.bottom = maxOf(out.bottom, inkBottom)
+                    }
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(root, 0) } catch (_: Throwable) {}
+            return if (out.right > out.left && out.bottom > out.top) out else null
+        }
+
+        private fun disableClockAncestorClips(views: List<View>) {
+            try {
+                val root = panelRoot() ?: return
+                for (view in views) {
+                    var p = view.parent as? View
+                    while (p != null && p !== root) {
+                        val vg = p as? ViewGroup
+                        if (vg != null && clockCustomAncestorClips.none { it.first === vg }) {
+                            if (vg.clipChildren || vg.clipToPadding) {
+                                clockCustomAncestorClips.add(Triple(vg, vg.clipChildren, vg.clipToPadding))
+                                vg.clipChildren = false
+                                vg.clipToPadding = false
+                            }
+                        }
+                        p = p.parent as? View
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+
+        private fun restoreClockAncestorClips() {
+            for ((vg, cc, ctp) in clockCustomAncestorClips) {
+                try { vg.clipChildren = cc; vg.clipToPadding = ctp } catch (_: Throwable) {}
+            }
+            clockCustomAncestorClips.clear()
+        }
+
+        private class ClockCompactItem(val role: ClockRoleView, val ink: android.graphics.RectF, var scale: Float = 1f)
+
+        /** 角色控件内 TextView 实际排版区域（panel 坐标，忽略 scale/translation），比 Paint 字形测量更贴近真实绘制边界 */
+        private fun clockRoleTextLayoutRect(root: View, panel: View): android.graphics.RectF? {
+            val out = android.graphics.RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                if (v is android.widget.TextView && !v.text.isNullOrBlank() && v.width > 0 && v.height > 0) {
+                    val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                    out.left = minOf(out.left, pos.first)
+                    out.top = minOf(out.top, pos.second)
+                    out.right = maxOf(out.right, pos.first + v.width)
+                    out.bottom = maxOf(out.bottom, pos.second + v.height)
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(root, 0) } catch (_: Throwable) {}
+            if (out.right > out.left && out.bottom > out.top) return out
+            return null
+        }
+
+        /** v1.7.2-test49 角色内实际字形区域（Paint ink + TextView 真实排版基线/对齐），用于按可见字形做等比适配 */
+        private fun clockRoleGlyphRect(root: View, panel: View): android.graphics.RectF? {
+            val out = android.graphics.RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            val tmp = android.graphics.Rect()
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                if (v is android.widget.TextView && !v.text.isNullOrBlank() && v.width > 0 && v.height > 0) {
+                    val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                    val str = v.text.toString()
+                    try { v.paint.getTextBounds(str, 0, str.length, tmp) } catch (_: Throwable) { tmp.set(0, 0, v.width, v.height) }
+                    if (tmp.right <= tmp.left || tmp.bottom <= tmp.top) {
+                        tmp.set(0, 0, v.width, v.height)
+                    }
+                    var baseline = v.baseline.toFloat()
+                    val lay = v.layout
+                    if (baseline <= 0f && lay != null && lay.lineCount > 0) baseline = lay.getLineBaseline(0).toFloat()
+                    if (baseline <= 0f) baseline = v.height / 2f
+                    var drawLeft = pos.first + v.compoundPaddingLeft
+                    if (lay != null && lay.lineCount > 0) {
+                        val contentW = (v.width - v.compoundPaddingLeft - v.compoundPaddingRight).coerceAtLeast(0)
+                        val extra = (contentW - lay.width).coerceAtLeast(0).toFloat()
+                        val hGrav = v.gravity and android.view.Gravity.HORIZONTAL_GRAVITY_MASK
+                        val alignDx = when (hGrav) {
+                            android.view.Gravity.CENTER_HORIZONTAL -> extra / 2f
+                            android.view.Gravity.RIGHT, android.view.Gravity.END -> extra
+                            else -> 0f
+                        }
+                        drawLeft += alignDx + lay.getLineLeft(0)
+                    }
+                    val inkLeft = drawLeft + tmp.left
+                    val inkRight = drawLeft + tmp.right
+                    val inkTop = pos.second + baseline + tmp.top
+                    val inkBottom = pos.second + baseline + tmp.bottom
+                    if (inkRight > inkLeft && inkBottom > inkTop) {
+                        out.left = minOf(out.left, inkLeft)
+                        out.top = minOf(out.top, inkTop)
+                        out.right = maxOf(out.right, inkRight)
+                        out.bottom = maxOf(out.bottom, inkBottom)
+                    }
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(root, 0) } catch (_: Throwable) {}
+            return if (out.right > out.left && out.bottom > out.top) out else null
+        }
+
+        /** v1.7.2-test49 style_12（4号）：保持原生竖向 Hour/Minute 排布，用 HGHT=180 字体轴略微变宽，并按可见字形随大卡/小卡高度等比自适应 */
+        /** v1.7.2-test54 计算角色控件文字实际绘制边界：仅用 Paint 文本测量 + TextView gravity 对齐，不读取可能异常的 layout.getLineLeft */
+        private fun clockRoleSafeInkRect(root: View, panel: View): android.graphics.RectF? {
+            val out = android.graphics.RectF(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            val tmp = android.graphics.Rect()
+            fun walk(v: View, depth: Int) {
+                if (depth > 40 || v.visibility != View.VISIBLE) return
+                if (v is android.widget.TextView && !v.text.isNullOrBlank() && v.width > 0 && v.height > 0) {
+                    val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                    val str = v.text.toString()
+                    try { v.paint.getTextBounds(str, 0, str.length, tmp) } catch (_: Throwable) { tmp.set(0, 0, v.width, v.height) }
+                    val textW = try { v.paint.measureText(str) } catch (_: Throwable) { v.width.toFloat() }
+                    if (textW <= 0f) return
+                    var baseline = v.baseline.toFloat()
+                    if (baseline <= 0f) baseline = v.height / 2f
+                    val contentW = (v.width - v.compoundPaddingLeft - v.compoundPaddingRight).coerceAtLeast(0)
+                    val hGrav = v.gravity and android.view.Gravity.HORIZONTAL_GRAVITY_MASK
+                    val alignDx = when (hGrav) {
+                        android.view.Gravity.CENTER_HORIZONTAL -> (contentW - textW) / 2f
+                        android.view.Gravity.RIGHT, android.view.Gravity.END -> contentW - textW
+                        else -> 0f
+                    }
+                    val left = pos.first + v.compoundPaddingLeft + alignDx
+                    val inkTop = pos.second + baseline + tmp.top
+                    val inkBottom = pos.second + baseline + tmp.bottom
+                    if (inkBottom > inkTop) {
+                        out.left = minOf(out.left, left)
+                        out.top = minOf(out.top, inkTop)
+                        out.right = maxOf(out.right, left + textW)
+                        out.bottom = maxOf(out.bottom, inkBottom)
+                    }
+                    return
+                }
+                if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+            try { walk(root, 0) } catch (_: Throwable) {}
+            return if (out.right > out.left && out.bottom > out.top) out else null
+        }
+
+        /** v1.7.2-test82 第三组样式顶部日期/星期/农历信息行的目标计算（供初始布局与退场动画期间的每帧跟随重算共用，公式与 computeGroup2SwitchClock 一致） */
+        private fun computeGroup2SwitchInfoPlans(panel: ViewGroup, panelW: Int): ArrayList<ClockViewTarget> {
+            val out = ArrayList<ClockViewTarget>()
+            val box = findClockBox(panel) ?: return out
+            val roles = collectClockRoleViews(box, panel)
+            val infoRoles = roles.filter { it.kind == "date" || it.kind == "weekday" || it.kind == "lunar" }
+            if (infoRoles.isEmpty()) return out
+            val top = dp(104).toFloat()
+            fun addTarget(v: View, ink: android.graphics.RectF, sc: Float, targetLeft: Float, targetTop: Float) {
+                val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                val ox = ink.left - pos.first
+                val oy = ink.top - pos.second
+                val tx = targetLeft - pos.first - ox * sc
+                val ty = targetTop - pos.second - oy * sc
+                out.add(ClockViewTarget(v, sc, sc, tx, ty))
+            }
+            val infoItems = ArrayList<ClockCompactItem>()
+            for (r in infoRoles) {
+                val ink = clockRoleSafeInkRect(r.view, panel) ?: continue
+                infoItems.add(ClockCompactItem(r, ink))
+            }
+            val infoGap = dp(8).toFloat()
+            val targetInfoH = dp(19).toFloat()
+            for (it in infoItems) it.scale = (targetInfoH / it.ink.height().coerceAtLeast(1f)).coerceAtMost(1f)
+            var infoW = infoGap * maxOf(0, infoItems.size - 1).toFloat()
+            for (it in infoItems) infoW += it.ink.width() * it.scale
+            val maxInfoW = panelW * 0.72f
+            if (infoW > maxInfoW && infoW > 0f) {
+                val f = maxInfoW / infoW
+                for (it in infoItems) it.scale *= f
+                infoW = maxInfoW
+            }
+            var infoRowH = 0f
+            for (it in infoItems) infoRowH = maxOf(infoRowH, it.ink.height() * it.scale)
+            if (infoItems.isNotEmpty()) {
+                var cx = (panelW - infoW) / 2f
+                for (it in infoItems) {
+                    val w = it.ink.width() * it.scale
+                    val h = it.ink.height() * it.scale
+                    addTarget(it.role.view, it.ink, it.scale, cx, top + (infoRowH - h) / 2f)
+                    cx += w + infoGap
+                }
+            }
+            return out
+        }
+
+        /** v1.7.2-test53 5/6/9 号样式打开实况卡片时（大卡/小卡均适用）临时切换为 2/3 组的宽体横排外观：日期一行 + 宽体时间一行，居中排布 */
+        private fun computeGroup2SwitchClock(panel: ViewGroup, panelW: Int, cardTop: Int, dockTopPanel: Float, clockStyleId: Int) {
+            group2TimeBottomPanel = Float.NaN
+            if (clockSplitViews.isNotEmpty()) restoreSplitClock(animate = false, reason = "group2switch-prep")
+            val box = findClockBox(panel)
+            val roles = collectClockRoleViews(box, panel)
+            val timeRoles = roles.filter { it.kind == "hour" || it.kind == "minute" || it.kind == "sep" || it.kind == "time" }
+                .sortedBy { when (it.kind) { "hour", "time" -> 0; "sep" -> 1; "minute" -> 2; else -> 3 } }
+            val infoRoles = roles.filter { it.kind == "date" || it.kind == "weekday" || it.kind == "lunar" }
+            if (timeRoles.isEmpty()) {
+                clockCustomPlan = emptyList()
+                return
+            }
+            val bottom = if (dockTopPanel.isFinite()) dockTopPanel - dp(8) else cardTop.toFloat() - dp(10)
+            val top = dp(104).toFloat()
+            disableClockAncestorClips(roles.map { it.view })
+            // v1.7.2-test63 展开的小卡片（非导航卡，cardTop>340dp）用 2/3 组小卡片样式，地图等大卡片（cardTop<=340dp）用宽体大卡片样式
+            val group2BigCard = cardTop <= dp(340)
+            clockWideAxisDesired = true
+            // v1.7.2-test65 不改原生时间控件：用独立叠层输出 HGHT 窄高字体；原生时间隐藏，关闭时无痕恢复
+            val timeRoots = timeRoles.map { it.view }
+            val timeSource = timeRoles.firstNotNullOfOrNull { r -> collectClockTextViews(r.view).firstOrNull() }
+            val timeColor = try { timeSource?.currentTextColor ?: android.graphics.Color.WHITE } catch (_: Throwable) { android.graphics.Color.WHITE }
+            val timeDigits = group2DigitsFromRoles(timeRoles.map { it.view to it.kind })
+            val plans = ArrayList<ClockViewTarget>()
+            fun addTarget(v: View, ink: android.graphics.RectF, sc: Float, targetLeft: Float, targetTop: Float) {
+                val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                val ox = ink.left - pos.first
+                val oy = ink.top - pos.second
+                val tx = targetLeft - pos.first - ox * sc
+                val ty = targetTop - pos.second - oy * sc
+                plans.add(ClockViewTarget(v, sc, sc, tx, ty))
+            }
+            // 日期 / 星期 / 农历收成一行，居中放在顶部
+            val infoItems = ArrayList<ClockCompactItem>()
+            for (r in infoRoles) {
+                val ink = clockRoleSafeInkRect(r.view, panel) ?: continue
+                infoItems.add(ClockCompactItem(r, ink))
+            }
+            val infoGap = dp(8).toFloat()
+            val targetInfoH = dp(19).toFloat()
+            for (it in infoItems) it.scale = (targetInfoH / it.ink.height().coerceAtLeast(1f)).coerceAtMost(1f)
+            var infoW = infoGap * maxOf(0, infoItems.size - 1).toFloat()
+            for (it in infoItems) infoW += it.ink.width() * it.scale
+            val maxInfoW = panelW * 0.72f
+            if (infoW > maxInfoW && infoW > 0f) {
+                val f = maxInfoW / infoW
+                for (it in infoItems) it.scale *= f
+                infoW = maxInfoW
+            }
+            var infoRowH = 0f
+            for (it in infoItems) infoRowH = maxOf(infoRowH, it.ink.height() * it.scale)
+            if (infoItems.isNotEmpty()) {
+                var cx = (panelW - infoW) / 2f
+                for (it in infoItems) {
+                    val w = it.ink.width() * it.scale
+                    val h = it.ink.height() * it.scale
+                    addTarget(it.role.view, it.ink, it.scale, cx, top + (infoRowH - h) / 2f)
+                    cx += w + infoGap
+                }
+            }
+            // 时间行交给 HGHT 字体叠层（等比缩放，按可用高度和最大宽度取小值，不再压到小组件/卡片上）
+            val rowTop = top + infoRowH + if (infoRowH > 0f) dp(6).toFloat() else 0f
+            val availH = (bottom - rowTop - dp(4).toFloat()).coerceAtLeast(dp(50).toFloat())
+            val maxW = panelW * if (group2BigCard) 0.64f else 0.86f
+            showGroup2ClockOverlay(panel, panelW, timeDigits, timeColor, timeRoots, rowTop, availH, maxW, group2BigCard, timeSource)
+            group2OverlaySourceRoles = timeRoles.map { it.view to it.kind }
+            val sig = "style=$clockStyleId group2Switch big=$group2BigCard n=${plans.size} info=${infoItems.size} digits=$timeDigits rowTop=$rowTop avail=${availH.toInt()} maxW=${maxW.toInt()}"
+            if (sig != lastClockCustomPlanSig) {
+                lastClockCustomPlanSig = sig
+                LockIslandHook.diag("live: custom clock plan $sig")
+                for (t in plans.take(8)) {
+                    val p = clockViewLayoutPosInPanel(t.view, panel)
+                    LockIslandHook.diag("live: custom tgt ${t.view.javaClass.simpleName} s=${String.format(java.util.Locale.US, "%.3f", t.sx)} tx=${t.tx.toInt()} ty=${t.ty.toInt()} layout=$p")
+                }
+            }
+            clockCustomPlan = plans
+            group2PlanPanel = panel
+            group2PlanPanelW = panelW
+            group2PlanCardTop = cardTop
+            group2PlanDockTop = dockTopPanel
+            group2PlanStyle = clockStyleId
+            // v1.7.2-test87 从媒体页退场/控件替换期间逐帧校验角色集合与日期位置，保证第一帧起就是稳定紧凑外观
+            scheduleGroup2InfoFollow()
+        }
+
+        private fun computeStyle12VerticalClock(panel: ViewGroup, panelW: Int, cardTop: Int, dockTopPanel: Float, clockStyleId: Int) {
+            if (clockSplitViews.isNotEmpty()) restoreSplitClock(animate = false, reason = "style12-prep")
+            val box = findClockBox(panel)
+            val roles = collectClockRoleViews(box, panel)
+            val timeRoles = roles.filter { it.kind == "hour" || it.kind == "minute" || it.kind == "sep" || it.kind == "time" }
+                .sortedBy { when (it.kind) { "hour", "time" -> 0; "sep" -> 1; "minute" -> 2; else -> 3 } }
+            if (timeRoles.isEmpty()) {
+                clockCustomPlan = emptyList()
+                restoreClockWideAxis()
+                return
+            }
+            clockWideAxisDesired = false
+            restoreClockWideAxis()
+            val items = ArrayList<ClockCompactItem>()
+            for (r in timeRoles) {
+                val rect = clockRoleGlyphRect(r.view, panel) ?: clockRoleTextLayoutRect(r.view, panel) ?: clockViewsLayoutRectInPanel(listOf(r.view), panel)
+                if (rect.width() > 0f && rect.height() > 0f) items.add(ClockCompactItem(r, rect))
+            }
+            if (items.isEmpty()) {
+                clockCustomPlan = emptyList()
+                return
+            }
+            disableClockAncestorClips(items.map { it.role.view })
+            val regionLeft = panelW * 0.025f
+            val regionRight = panelW * 0.48f
+            val regionW = (regionRight - regionLeft).coerceAtLeast(dp(160).toFloat())
+            val topLimit = dp(104).toFloat()
+            val bottomLimit = (cardTop.toFloat() - dp(12)).coerceAtLeast(topLimit + dp(80))
+            val availH = (bottomLimit - topLimit).coerceAtLeast(dp(80).toFloat())
+            // 字体轴变宽会让每个数字控件内部留白变大；这里按实际字形高度重新紧凑竖排，保持原生 8dp 数字间距
+            val gapNat = dp(8).toFloat()
+            var maxW = 0f
+            var sumH = 0f
+            for (it in items) {
+                maxW = maxOf(maxW, it.ink.width())
+                sumH += it.ink.height()
+            }
+            val gapTotal = gapNat * maxOf(0, items.size - 1)
+            val totalNatH = (sumH + gapTotal).coerceAtLeast(1f)
+            val widthBoost = STYLE12_WIDTH_BOOST
+            val sc = minOf(1f, regionW / (maxW * widthBoost).coerceAtLeast(1f), availH / totalNatH).coerceIn(0.15f, 1f)
+            val sx = sc * widthBoost
+            val sy = sc
+            val centerX = (regionLeft + regionRight) / 2f
+            val targetTop = topLimit
+            val plans = ArrayList<ClockViewTarget>()
+            fun addTarget(v: View, ink: android.graphics.RectF, txLeft: Float, txTop: Float) {
+                val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                val ox = ink.left - pos.first
+                val oy = ink.top - pos.second
+                val tx = txLeft - pos.first - ox * sx
+                val ty = txTop - pos.second - oy * sy
+                plans.add(ClockViewTarget(v, sx, sy, tx, ty))
+            }
+            var cursorY = targetTop
+            for (it in items) {
+                val tw = it.ink.width() * sx
+                val th = it.ink.height() * sy
+                addTarget(it.role.view, it.ink, centerX - tw / 2f, cursorY)
+                cursorY += th + gapNat * sy
+            }
+            clockCustomPlan = plans
+            val targetH = totalNatH * sy
+            val targetW = maxW * sx
+            val sig = "style=$clockStyleId vertical n=${plans.size} sx=${String.format(java.util.Locale.US, "%.3f", sx)} sy=${String.format(java.util.Locale.US, "%.3f", sy)} boost=$widthBoost top=$targetTop bottomLimit=$bottomLimit cardTop=$cardTop nat=${maxW.toInt()}x${totalNatH.toInt()} tgt=${(centerX - targetW / 2f).toInt()},${targetTop.toInt()},${targetW.toInt()}x${targetH.toInt()}"
+            if (sig != lastClockCustomPlanSig) {
+                lastClockCustomPlanSig = sig
+                LockIslandHook.diag("live: custom clock plan $sig")
+                for ((i, it) in items.withIndex()) {
+                    val p = clockViewLayoutPosInPanel(it.role.view, panel)
+                    val t = plans.getOrNull(i)
+                    LockIslandHook.diag("live: custom tgt ${it.role.kind}/${it.role.view.javaClass.simpleName} sx=${String.format(java.util.Locale.US, "%.3f", sx)} sy=${String.format(java.util.Locale.US, "%.3f", sy)} tx=${t?.tx?.toInt()} ty=${t?.ty?.toInt()} layout=$p glyph=${it.ink.left.toInt()},${it.ink.top.toInt()},${it.ink.width().toInt()}x${it.ink.height().toInt()}")
+                }
+            }
+        }
+
+        /** 计算多行/多块时钟的精简布局；只记录目标变换，应用由 applyCustomClockPlan 完成 */
+        private fun computeCustomClockPlan(panel: ViewGroup, panelW: Int, cardTop: Int, dockTopPanel: Float, clockStyleId: Int) {
+            if (clockStyleId == 12) {
+                computeStyle12VerticalClock(panel, panelW, cardTop, dockTopPanel, clockStyleId)
+                return
+            }
+            if (clockStyleId in GROUP2_SWITCH_STYLES) {
+                computeGroup2SwitchClock(panel, panelW, cardTop, dockTopPanel, clockStyleId)
+                return
+            }
+            if (clockSplitViews.isNotEmpty()) restoreSplitClock(animate = false, reason = "custom-prep")
+            val box = findClockBox(panel)
+            val roles = collectClockRoleViews(box, panel)
+            val timeRoles = roles.filter { it.kind == "hour" || it.kind == "minute" || it.kind == "sep" || it.kind == "time" }
+                .sortedBy { when (it.kind) { "hour", "time" -> 0; "sep" -> 1; "minute" -> 2; else -> 3 } }
+            val infoRoles = roles.filter { it.kind == "date" || it.kind == "weekday" || it.kind == "lunar" }
+            if (timeRoles.isEmpty()) {
+                clockCustomPlan = emptyList()
+                return
+            }
+            val bottom = if (dockTopPanel.isFinite()) dockTopPanel - dp(8) else cardTop.toFloat() - dp(10)
+            val nativeRect = clockViewsLayoutRectInPanel(roles.map { it.view }, panel)
+            // 原生摆放已经装得下就不改动（例如紧凑的 style_2 小卡片）
+            if (nativeRect.bottom <= bottom + 0.5f) {
+                clockCustomPlan = emptyList()
+                clockWideAxisDesired = false
+                return
+            }
+            val timeRoots = timeRoles.map { it.view }
+            disableClockAncestorClips(roles.map { it.view })
+            applyClockWideAxis(timeRoots)
+            clockWideAxisDesired = true
+            val top = dp(104).toFloat()
+            val plans = ArrayList<ClockViewTarget>()
+            fun addTarget(v: View, ink: android.graphics.RectF, sc: Float, targetLeft: Float, targetTop: Float) {
+                val pos = clockViewLayoutPosInPanel(v, panel) ?: return
+                val ox = ink.left - pos.first
+                val oy = ink.top - pos.second
+                val tx = targetLeft - pos.first - ox * sc
+                val ty = targetTop - pos.second - oy * sc
+                plans.add(ClockViewTarget(v, sc, sc, tx, ty))
+            }
+            // 日期/星期/农历收成一行，缩到接近默认组日期字号
+            val infoItems = ArrayList<ClockCompactItem>()
+            for (r in infoRoles) {
+                val ink = clockRoleInkRect(r.view, panel) ?: continue
+                infoItems.add(ClockCompactItem(r, ink))
+            }
+            val infoGap = dp(6).toFloat()
+            val targetInfoH = dp(18).toFloat()
+            for (it in infoItems) it.scale = (targetInfoH / it.ink.height().coerceAtLeast(1f)).coerceAtMost(1f)
+            var infoW = infoGap * maxOf(0, infoItems.size - 1).toFloat()
+            for (it in infoItems) infoW += it.ink.width() * it.scale
+            val maxInfoW = panelW * 0.72f
+            if (infoW > maxInfoW && infoW > 0f) {
+                val f = maxInfoW / infoW
+                for (it in infoItems) it.scale *= f
+                infoW = maxInfoW
+            }
+            var infoRowH = 0f
+            for (it in infoItems) infoRowH = maxOf(infoRowH, it.ink.height() * it.scale)
+            if (infoItems.isNotEmpty()) {
+                var cx = (panelW - infoW) / 2f
+                for (it in infoItems) {
+                    val w = it.ink.width() * it.scale
+                    val h = it.ink.height() * it.scale
+                    addTarget(it.role.view, it.ink, it.scale, cx, top + (infoRowH - h) / 2f)
+                    cx += w + infoGap
+                }
+            }
+            // 时间数字（小时/分钟/冒号，或整体 TimeMinuteWidget）横向排成一行，套 HGHT 宽体后按默认组宽度等比缩放
+            val timeItems = ArrayList<ClockCompactItem>()
+            for (r in timeRoles) {
+                val ink = clockRoleInkRect(r.view, panel) ?: continue
+                timeItems.add(ClockCompactItem(r, ink))
+            }
+            if (timeItems.isNotEmpty()) {
+                val gaps = ArrayList<Float>()
+                for (i in 1 until timeItems.size) {
+                    val a = timeItems[i - 1].role.kind
+                    val b = timeItems[i].role.kind
+                    gaps.add(if (a == "sep" || b == "sep") 0f else dp(3).toFloat())
+                }
+                var natW = 0f
+                var maxH = 0f
+                for (it in timeItems) {
+                    natW += it.ink.width()
+                    maxH = maxOf(maxH, it.ink.height())
+                }
+                for (g in gaps) natW += g
+                val desiredW = (panelW * 0.62f).coerceAtLeast(dp(190).toFloat())
+                val rowTop = top + infoRowH + if (infoRowH > 0f) dp(5).toFloat() else 0f
+                val availTimeH = (bottom - rowTop).coerceAtLeast(dp(50).toFloat())
+                var sc = minOf(desiredW / natW.coerceAtLeast(1f), availTimeH / maxH.coerceAtLeast(1f))
+                sc = sc.coerceIn(0.12f, 1f)
+                val scaledRowW = natW * sc
+                var cx = (panelW - scaledRowW) / 2f
+                for ((i, it) in timeItems.withIndex()) {
+                    val w = it.ink.width() * sc
+                    val h = it.ink.height() * sc
+                    addTarget(it.role.view, it.ink, sc, cx, rowTop + (maxH * sc - h) / 2f)
+                    cx += w + if (i < gaps.size) gaps[i] * sc else 0f
+                }
+                val sig = "style=$clockStyleId n=${plans.size} info=${infoItems.size} time=${timeItems.size} sc=${String.format(java.util.Locale.US, "%.3f", sc)} rowTop=$rowTop bottom=$bottom"
+                if (sig != lastClockCustomPlanSig) {
+                    lastClockCustomPlanSig = sig
+                    LockIslandHook.diag("live: custom clock plan $sig")
+                    for (t in plans.take(8)) {
+                        val p = clockViewLayoutPosInPanel(t.view, panel)
+                        LockIslandHook.diag("live: custom tgt ${t.view.javaClass.simpleName} s=${String.format(java.util.Locale.US, "%.3f", t.sx)} tx=${t.tx.toInt()} ty=${t.ty.toInt()} layout=$p")
+                    }
+                }
+            }
+            clockCustomPlan = plans
+        }
+
+        private fun restoreCustomTransformViews(animate: Boolean, reason: String) {
+            val views = ArrayList(clockCustomManaged)
+            if (views.isEmpty()) {
+                clockCustomApplied = false
+                clockCustomAppliedTargets.clear()
+                return
+            }
+            for (v in views) {
+                val o = clockCustomOrig[v] ?: continue
+                try {
+                    v.animate().cancel()
+                    v.scaleX = o.sx
+                    v.scaleY = o.sy
+                    v.translationX = o.tx
+                    v.translationY = o.ty
+                    v.alpha = o.alpha
+                    v.pivotX = o.pivotX
+                    v.pivotY = o.pivotY
+                } catch (_: Throwable) {}
+            }
+            clockCustomManaged = ArrayList()
+            clockCustomOrig.clear()
+            clockCustomAppliedTargets.clear()
+            clockCustomApplied = false
+            lastClockCustomLog = ""
+            lastClockCustomPlanSig = ""
+            restoreClockAncestorClips()
+            LockIslandHook.diag("live: custom clock restore ($reason) n=${views.size}")
+        }
+
+        private fun restoreCustomClockPlan(animate: Boolean, reason: String) {
+            restoreCustomTransformViews(animate, reason)
+            clockWideAxisDesired = false
+            restoreClockWideAxis()
+        }
+
+        private fun applyCustomClockPlan() {
+            val plan = clockCustomPlan
+            if (plan.isEmpty()) {
+                if (clockCustomManaged.isNotEmpty() || clockCustomApplied) restoreCustomClockPlan(false, "natural-fit")
+                else restoreClockWideAxis()
+                return
+            }
+            val setChanged = clockCustomManaged.size != plan.size || plan.any { t -> clockCustomManaged.none { it === t.view } }
+            if (setChanged) {
+                if (clockCustomManaged.isNotEmpty()) restoreCustomTransformViews(false, "set-change")
+            }
+            disableClockAncestorClips(plan.map { it.view })
+            var changed = false
+            for (t in plan) {
+                val v = t.view
+                if (!clockCustomOrig.containsKey(v)) {
+                    // v1.7.2-test87 第三组在原生媒体页退场窗口内就提前套用紧凑外观时，日期/时间控件可能正被系统做
+                    // 半程缩放/透明动画；还原基线固定用自然态 1/1/0/0/alpha1，避免收起后还原成半截状态。
+                    val transitionNow = currentClockStyleId in GROUP2_SWITCH_STYLES &&
+                        SystemClock.elapsedRealtime() < group2ClockAdaptSuppressUntil
+                    clockCustomOrig[v] = if (transitionNow) {
+                        SplitClockOrig(1f, 1f, 0f, 0f, 1f, 0f, 0f)
+                    } else {
+                        SplitClockOrig(v.scaleX, v.scaleY, v.translationX, v.translationY, v.alpha, v.pivotX, v.pivotY)
+                    }
+                    clockCustomManaged.add(v)
+                    LockIslandHook.diag("live: custom orig ${v.javaClass.simpleName} sx=${v.scaleX} sy=${v.scaleY} tx=${v.translationX} ty=${v.translationY} alpha=${v.alpha} neutral=$transitionNow")
+                }
+                val prev = clockCustomAppliedTargets[v]
+                if (prev != null && Math.abs(prev.sx - t.sx) <= 0.0025f && Math.abs(prev.tx - t.tx) <= 0.8f && Math.abs(prev.ty - t.ty) <= 0.8f) continue
+                changed = true
+                try {
+                    if (v.parent == null || !v.isAttachedToWindow) continue
+                    v.animate().cancel()
+                    v.pivotX = 0f
+                    v.pivotY = 0f
+                    v.alpha = 1f
+                    v.scaleX = t.sx
+                    v.scaleY = t.sy
+                    v.translationX = t.tx
+                    v.translationY = t.ty
+                    clockCustomAppliedTargets[v] = t
+                } catch (_: Throwable) {}
+            }
+            clockCustomApplied = true
+            if (changed) {
+                val msg = "live: custom clock compact n=${plan.size} style=$currentClockStyleId"
+                if (msg != lastClockCustomLog) {
+                    lastClockCustomLog = msg
+                    LockIslandHook.diag(msg)
+                }
+                if (currentClockStyleId in GROUP2_SWITCH_STYLES) scheduleGroup2InfoFollow()
+            }
+        }
+
+        private var group2InfoFollowUntil = 0L
+        private var group2InfoFollowActive = false
+        private var group2InfoFollowing = false
+        private var group2InfoFollowLogs = 0
+        private var group2InfoPreDraw: android.view.ViewTreeObserver.OnPreDrawListener? = null
+        private var group2InfoPreDrawHost: View? = null
+
+        private val GROUP2_INFO_FOLLOW_WINDOW_MS = 3000L
+
+        /** v1.7.2-test91 只在真正打开卡片/切换卡片时开启一个新的 3 秒跟随窗口；周期 tick 的重复 compute 不再续期，避免卡片打开期间 60fps 循环常驻 */
+        private fun armGroup2InfoFollowWindow() {
+            try {
+                group2InfoFollowUntil = SystemClock.elapsedRealtime() + GROUP2_INFO_FOLLOW_WINDOW_MS
+                group2InfoFollowLogs = 0
+            } catch (_: Throwable) {}
+        }
+
+        private fun stopGroup2InfoFollow() {
+            group2InfoFollowActive = false
+            group2InfoFollowUntil = 0L
+            try { handler.removeCallbacks(group2InfoFollowRunnable) } catch (_: Throwable) {}
+            removeGroup2InfoPreDraw()
+        }
+
+        /** v1.7.2-test83 从原生媒体页展开第三组样式时，原生日期控件退场过程中内部布局/基线仍在变化：在每帧 layout 完成后、绘制之前重新测量并写入新位移，让日期行在每一帧都钉在目标位置，不再出现任何弹动/过渡动画 */
+        private fun scheduleGroup2InfoFollow() {
+            try {
+                val now = SystemClock.elapsedRealtime()
+                if (!liveWindowOpen || now > group2InfoFollowUntil || currentClockStyleId !in GROUP2_SWITCH_STYLES) return
+                ensureGroup2InfoPreDraw()
+                if (group2InfoFollowActive) return
+                group2InfoFollowActive = true
+                handler.removeCallbacks(group2InfoFollowRunnable)
+                handler.postDelayed(group2InfoFollowRunnable, 16L)
+            } catch (_: Throwable) {}
+        }
+
+        private fun ensureGroup2InfoPreDraw() {
+            val panel = panelRoot() ?: return
+            if (group2InfoPreDraw != null && group2InfoPreDrawHost === panel) return
+            removeGroup2InfoPreDraw()
+            try {
+                val l = android.view.ViewTreeObserver.OnPreDrawListener {
+                    try {
+                        if (liveWindowOpen && SystemClock.elapsedRealtime() <= group2InfoFollowUntil && currentClockStyleId in GROUP2_SWITCH_STYLES) {
+                            refreshGroup2InfoTargets(panel)
+                        }
+                    } catch (_: Throwable) {}
+                    true
+                }
+                panel.viewTreeObserver.addOnPreDrawListener(l)
+                group2InfoPreDraw = l
+                group2InfoPreDrawHost = panel
+            } catch (_: Throwable) {}
+        }
+
+        private fun removeGroup2InfoPreDraw() {
+            val l = group2InfoPreDraw
+            val p = group2InfoPreDrawHost
+            try { if (l != null && p != null) p.viewTreeObserver.removeOnPreDrawListener(l) } catch (_: Throwable) {}
+            group2InfoPreDraw = null
+            group2InfoPreDrawHost = null
+        }
+
+        private fun refreshGroup2InfoTargets(panel: ViewGroup) {
+            val pw = panel.width
+            if (pw <= 0) return
+            val targets = computeGroup2SwitchInfoPlans(panel, pw)
+            val old = clockCustomPlan
+            val sameSet = targets.isNotEmpty() && old.isNotEmpty() && targets.size == old.size &&
+                targets.indices.all { old[it].view === targets[it].view }
+            if (targets.isEmpty() && old.isEmpty()) {
+                // 没有日期/星期角色时（例如个别样式）只要时间叠层已经就位就不必每帧重算
+                val ov = group2ClockOverlay
+                if (ov != null && ov.parent === panel && ov.visibility == View.VISIBLE) return
+            }
+            if (!sameSet) {
+                // v1.7.2-test87 媒体页退场过程中系统会替换普通锁屏时钟控件（或首帧还没找到角色/叠层）：
+                // 一旦角色集合变化或当前为空，立即重算完整计划，让时间叠层与日期从第一帧就落到正确控件上。
+                try {
+                    val oldSize = old.size
+                    val wasEmpty = old.isEmpty()
+                    computeGroup2SwitchClock(panel, pw, group2PlanCardTop, group2PlanDockTop, currentClockStyleId)
+                    applyCustomClockPlan()
+                    if (group2InfoFollowLogs < 24) {
+                        group2InfoFollowLogs++
+                        LockIslandHook.diag("live: group2 info recompute #$group2InfoFollowLogs style=$currentClockStyleId old=$oldSize new=${clockCustomPlan.size} empty=$wasEmpty")
+                    }
+                } catch (_: Throwable) {}
+                return
+            }
+            var diff = false
+            var maxDy = 0f
+            for (i in targets.indices) {
+                val a = old[i]
+                val b = targets[i]
+                if (Math.abs(a.tx - b.tx) > 0.35f || Math.abs(a.ty - b.ty) > 0.35f || Math.abs(a.sx - b.sx) > 0.002f) {
+                    diff = true
+                    maxDy = maxOf(maxDy, Math.abs(a.ty - b.ty))
+                }
+            }
+            if (diff) {
+                group2InfoFollowing = true
+                clockCustomPlan = targets
+                applyCustomClockPlan()
+                if (group2InfoFollowLogs < 20) {
+                    group2InfoFollowLogs++
+                    LockIslandHook.diag("live: group2 info follow #$group2InfoFollowLogs style=$currentClockStyleId n=${targets.size} maxDy=${String.format(java.util.Locale.US, "%.1f", maxDy)} ty0=${targets[0].ty.toInt()}")
+                }
+            }
+        }
+
+        private val group2InfoFollowRunnable = object : Runnable {
+            override fun run() {
+                try {
+                    val now = SystemClock.elapsedRealtime()
+                    if (!liveWindowOpen || now > group2InfoFollowUntil || currentClockStyleId !in GROUP2_SWITCH_STYLES) {
+                        group2InfoFollowActive = false
+                        removeGroup2InfoPreDraw()
+                        return
+                    }
+                    val panel = panelRoot()
+                    if (panel != null) {
+                        ensureGroup2InfoPreDraw()
+                        refreshGroup2InfoTargets(panel)
+                    }
+                    handler.postDelayed(this, 16L)
+                } catch (_: Throwable) {
+                    try { handler.postDelayed(this, 32L) } catch (_: Throwable) {}
+                }
+            }
+        }
+
+        /** v1.7.2-test81 临时诊断：第三组媒体页切换后按帧采样自定义时钟视图变换，定位日期缓慢移动来源 */
+        private fun startCustomPlanTrace() {
+            try { handler.removeCallbacks(customPlanTraceRunnable) } catch (_: Throwable) {}
+            customPlanTraceSeq = 0
+            handler.postDelayed(customPlanTraceRunnable, 0L)
+        }
+
+        private var customPlanTraceSeq = 0
+        private val customPlanTraceRunnable = object : Runnable {
+            override fun run() {
+                try {
+                    if (!liveWindowOpen || customPlanTraceSeq > 26) return
+                    val plan = clockCustomPlan
+                    val panel = panelRoot() ?: return
+                    if (plan.isEmpty()) return
+                    val sb = StringBuilder("live: custom trace #$customPlanTraceSeq style=$currentClockStyleId ")
+                    for (t in plan) {
+                        val v = t.view
+                        val loc = IntArray(2)
+                        v.getLocationOnScreen(loc)
+                        val lp = clockViewLayoutPosInPanel(v, panel)
+                        sb.append(v.javaClass.simpleName)
+                            .append("{tx=").append(String.format(java.util.Locale.US, "%.1f", v.translationX))
+                            .append(",ty=").append(String.format(java.util.Locale.US, "%.1f", v.translationY))
+                            .append(",sx=").append(String.format(java.util.Locale.US, "%.3f", v.scaleX))
+                            .append(",sy=").append(String.format(java.util.Locale.US, "%.3f", v.scaleY))
+                            .append(",locY=").append(loc[1])
+                            .append(",ly=").append(lp?.second)
+                            .append("} ")
+                    }
+                    LockIslandHook.diag(sb.toString())
+                    customPlanTraceSeq++
+                    handler.postDelayed(this, 120L)
+                } catch (_: Throwable) {}
+            }
+        }
+
+        private fun applySplitClockAvoidance(views: List<View>, hide: Boolean, panel: View) {
+            if (!hide) {
+                if (clockSplitViews.isNotEmpty()) restoreSplitClock(animate = true, reason = "show-natural")
+                else restoreClockWideAxis()
+                return
+            }
+            val target = clockCompactTarget.coerceIn(0.15f, 1f)
+            val targetX = target
+            val shift = clockCompactShift
+            val needTransform = target < 0.995f || targetX < 0.995f || targetX > 1.005f || Math.abs(shift) > 0.5f
+            if (!needTransform) {
+                // 空间足够：保持系统自然尺寸和位置，不再把小时钟强行压缩
+                // v1.7.2-test84 第2组从大卡切回小卡等场景直接落位，不播恢复过渡动画
+                if (clockSplitViews.isNotEmpty()) restoreSplitClock(animate = currentClockStyleId !in CLOCK_GROUP2, reason = "fits")
+                return
+            }
+            if (!sameClockViewList(clockSplitViews, views)) {
+                if (clockSplitViews.isNotEmpty()) restoreSplitClock(animate = false, reason = "style-switch")
+                snapshotSplitClockViews(views, panel)
+            }
+            if (clockSplitApplied && Math.abs(clockSplitScaleApplied - target) <= 0.002f &&
+                Math.abs(clockSplitScaleXApplied - targetX) <= 0.002f &&
+                Math.abs(clockSplitShiftApplied - shift) <= 0.8f) return
+            clockNaturalRestoreUntil = 0L
+            for (v in views) {
+                val o = clockSplitOrig[v] ?: continue
+                try {
+                    if (v.parent == null || !v.isAttachedToWindow) continue
+                    val pos = clockViewLayoutPosInPanel(v, panel) ?: continue
+                    v.animate().cancel()
+                    v.pivotX = clockSplitPivotX - pos.first
+                    v.pivotY = clockSplitPivotY - pos.second
+                    v.alpha = o.alpha
+                    // v1.7.2-test84 第2组在媒体页展开、大卡↔小卡切换等所有适配中直接落位，不播缩放/位移动画
+                    val snapNow = currentClockStyleId in CLOCK_GROUP2
+                    if (snapNow) {
+                        v.scaleX = targetX
+                        v.scaleY = target
+                        v.translationX = o.tx
+                        v.translationY = o.ty + shift
+                    } else {
+                        v.animate().scaleX(targetX).scaleY(target)
+                            .translationX(o.tx).translationY(o.ty + shift)
+                            .setDuration(280L).setInterpolator(islandSpringSettle).start()
+                    }
+                } catch (_: Throwable) {}
+            }
+            clockSplitApplied = true
+            clockSplitScaleApplied = target
+            clockSplitScaleXApplied = targetX
+            clockSplitShiftApplied = shift
+            clockCompactApplied = true
+            clockCompactScaleApplied = target
+            clockCompactScaleXApplied = targetX
+            clockCompactShiftApplied = shift
+            lastClockAppliedScale = target
+            lastClockAppliedShift = shift
+            val msg = "live: split clock compact n=${views.size} sx=$targetX sy=$target shift=$shift"
+            if (msg != lastSplitClockLog) {
+                lastSplitClockLog = msg
+                LockIslandHook.diag(msg)
+            }
         }
 
         /** 时钟容器内可见叶节点（时钟数字）的最低点，按容器自身布局坐标计算，不受 scale/translation 影响 */
@@ -8281,9 +10343,16 @@ internal object Island {
             val maxH = (bottomLimit - minClockTop - dp(10)).coerceAtLeast(dp(250))
             val cardH = dp(desiredDp).coerceAtMost(maxH).coerceAtLeast(dp(240))
             val cardTop = (bottomLimit - cardH).coerceAtLeast(minClockTop)
+            // v1.7.2-test34 每轮定位先刷新当前时钟样式编号
+            val clockStyleId = refreshClockStyleId()
             // v1.3.30 先让原生锁屏小组件随卡片顶边上移，再把小部件顶边作为时钟缩放的下边界，三者联动
             var dockTopPanel = Float.NaN
-            try { dockTopPanel = updateKeyguardWidgetDock(cardTop, pLoc[1], animateWidgets) } catch (_: Throwable) {}
+            val isGroup2SwitchOpen = clockStyleId in GROUP2_SWITCH_STYLES
+            // v1.7.2-test63 恢复原生联动：小组件先移到卡片正上方一排，时钟在剩余空间里按小卡/大卡两套 2/3 样式排版
+            try { dockTopPanel = updateKeyguardWidgetDock(cardTop, pLoc[1], animateWidgets, group2Row = isGroup2SwitchOpen) } catch (_: Throwable) {}
+            if (!isCustomClockStyle(clockStyleId) && (clockCustomApplied || clockCustomManaged.isNotEmpty())) {
+                try { restoreCustomClockPlan(animate = false, reason = "style-not-custom") } catch (_: Throwable) {}
+            }
 
             val lp = holder.layoutParams as? FrameLayout.LayoutParams
             if (lp == null || lp.width != cardW || lp.height != cardH || lp.topMargin != cardTop || lp.leftMargin != side) {
@@ -8301,24 +10370,177 @@ internal object Island {
 
             // 计算原生时钟避让比例：大卡（导航）越高，锁屏时钟数字越向日期与卡片之间自动缩小/上移
             var target = 1f
+            var targetX = 1f
             var shift = 0f
             var dbg = ""
             try {
                 val box = findClockBox(panel)
-                if (box != null && box.width > 0 && box.height > 0) {
-                    val d = findClockDigitsView(box) ?: box
-                    // v1.3.17 基线只取布局 top（不受模块已应用的 scale/translationY 影响），避免切换媒体页/普通锁屏后基线累积漂移
-                    val dBaseTop = clockLayoutTopInPanel(d, panel).toFloat()
-                    val dH = d.height.coerceAtLeast(1).toFloat()
+                if (clockStyleId in CLOCK_GROUP2 &&
+                    android.os.SystemClock.elapsedRealtime() < group2ClockAdaptSuppressUntil) {
+                    // v1.7.2-test87 原生媒体锁屏退场期间仅第2组继续等待布局稳定；第三组(5/6/9/10号)改为从第一帧起
+                    // 就套用 2/3 组紧凑外观（时间由独立 HGHT 叠层固定位置绘制，不再等 morph 结束才缩小时钟；
+                    // 日期基线在过渡窗口内使用中性 1/1/0/0/alpha1，避免把系统退场半程态当成原生基线）。
+                    target = 1f
+                    targetX = 1f
+                    shift = 0f
+                    clockCustomPlan = emptyList()
+                    clockWideAxisDesired = false
+                    restoreClockWideAxis()
+                    dbg = " style=$clockStyleId group2 mediaTransition suppress"
+                } else if (isCustomClockStyle(clockStyleId)) {
+                    if (box != null && box.width > 0 && box.height > 0) {
+                        computeCustomClockPlan(panel, panelW, cardTop, dockTopPanel, clockStyleId)
+                    } else {
+                        clockCustomPlan = emptyList()
+                    }
+                    dbg = " style=$clockStyleId customCompact n=${clockCustomPlan.size}"
+                } else if (box != null && box.width > 0 && box.height > 0) {
+                    if (clockStyleId in CLOCK_DEFAULT_GROUP) {
+                        // 默认组（style_1/3/4/5/7）空间本来够放卡片，不参与自适应缩放/位移
+                        clockWideAxisDesired = false
+                        restoreClockWideAxis()
+                        dbg = " style=$clockStyleId defaultGroup skip"
+                    } else if (clockStyleId in CLOCK_GROUP2 && android.os.SystemClock.elapsedRealtime() < group2ClockAdaptSuppressUntil) {
+                        // v1.7.2-test77 原生媒体锁屏退出过渡期间先保持原生时钟不动，等系统切换完成后再做避让，避免掉帧
+                        target = 1f
+                        targetX = 1f
+                        shift = 0f
+                        clockWideAxisDesired = false
+                        restoreClockWideAxis()
+                        dbg = " style=$clockStyleId group2 mediaTransition suppress"
+                    } else {
                     val topLimit = dp(128).toFloat()          // 顶部日期行下方留白后的时钟数字顶边上限
                     // 有原生小部件联动时：时钟下边界改为小部件上移后的顶边；无小部件时沿用卡片顶边
                     val bottomLimitClock = if (dockTopPanel.isFinite()) dockTopPanel - dp(9) else cardTop.toFloat() - dp(10)
-                    val availH = (bottomLimitClock - topLimit).coerceAtLeast(dp(60).toFloat())
-                    val rawTarget = availH / dH
-                    target = rawTarget.coerceIn(if (dockTopPanel.isFinite()) 0.28f else 0.48f, 1f)
-                    if (target > 0.96f) target = 1f
-                    shift = if (target < 1f) (topLimit - dBaseTop) else 0f
-                    dbg = " box=${box.width}x${box.height} digits=${d.javaClass.simpleName}:${d.width}x${d.height} dTop=$dBaseTop ty=${d.translationY} sy=${d.scaleY} rawTarget=$rawTarget availH=$availH"
+                    // v1.7.2-test33 自然摆放优先：系统本来就把时钟放在小部件/卡片上方，只要没真碰到就不缩放不位移
+                    val naturalBottomLimit = if (dockTopPanel.isFinite()) dockTopPanel + dp(2) else cardTop.toFloat() - dp(8)
+                    val bigGroup2 = clockStyleId in CLOCK_GROUP2 && cardTop <= dp(340)
+                    var split = findSplitClockDigitViews(box)
+                    if (split.size < 2) {
+                        // v1.7.2-test36 style_11 的 box 内递归深度只找到一个数字控件时，回退整个 panel 找齐 Hour+Minute
+                        val panelSplit = findSplitClockDigitViews(panel)
+                        if (panelSplit.size >= 2) split = panelSplit
+                    }
+                    // v1.7.2-test40 先给样式2/3大卡片应用可变字体 HGHT 宽体轴，再测真实字形范围计算等比缩放
+                    var wideReapplied = false
+                    if (bigGroup2) {
+                        clockWideAxisDesired = true
+                        wideReapplied = if (split.isNotEmpty()) applyClockWideAxis(split)
+                            else applyClockWideAxis(listOf(findClockDigitsView(box) ?: box))
+                    } else {
+                        clockWideAxisDesired = false
+                        val hadWideAxis = clockWideAxisViews.isNotEmpty()
+                        restoreClockWideAxis()
+                        if (hadWideAxis) {
+                            // v1.7.2-test84 恢复自然字宽轴后同步重测时钟控件，避免下一帧仍用宽体字形的基线算出错误避让目标
+                            val relayoutRoots = if (split.isNotEmpty()) split else listOfNotNull(findClockDigitsView(box))
+                            for (r in relayoutRoots) {
+                                try {
+                                    if (r.width > 0 && r.height > 0) {
+                                        val ws = View.MeasureSpec.makeMeasureSpec(r.width, View.MeasureSpec.EXACTLY)
+                                        val hs = View.MeasureSpec.makeMeasureSpec(r.height, View.MeasureSpec.EXACTLY)
+                                        r.measure(ws, hs)
+                                        r.layout(r.left, r.top, r.right, r.bottom)
+                                    }
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                    }
+                    if (split.size < 2) {
+                        try {
+                            val panelSplit = findSplitClockDigitViews(panel)
+                            val info = panelSplit.joinToString(",") { v ->
+                                val p = clockViewLayoutPosInPanel(v, panel)
+                                "${v.javaClass.simpleName}:${v.width}x${v.height}:v${v.visibility}@${p?.first},${p?.second}"
+                            }
+                            val kids = (box as? ViewGroup)?.let { g ->
+                                (0 until minOf(g.childCount, 8)).joinToString(",") { i ->
+                                    val ch = g.getChildAt(i)
+                                    "${ch.javaClass.simpleName}:${ch.width}x${ch.height}:v${ch.visibility}"
+                                }
+                            } ?: ""
+                            val probe = " box=${box.javaClass.simpleName}:${box.width}x${box.height} kids=[$kids] split=${split.size} panelSplit=${panelSplit.size} info=$info"
+                            if (probe != lastSplitProbeSig) {
+                                lastSplitProbeSig = probe
+                                LockIslandHook.diag("live: clock probe$probe")
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    if (split.isNotEmpty()) {
+                        // v1.7.2-test30 新拆分式时钟：只测真正时钟数字控件的联合边界；空间足够时完全不缩放不挤压
+                        val fullRect = clockViewsLayoutRectInPanel(split, panel)
+                        val rect = if (clockStyleId in CLOCK_GROUP2) (clockViewsInkRectInPanel(split, panel) ?: fullRect) else fullRect
+                        if (rect.right > rect.left) {
+                            val dBottom = rect.bottom
+                            val dH = (rect.bottom - rect.top).coerceAtLeast(1f)
+                            if (dBottom <= naturalBottomLimit + 0.5f) {
+                                target = 1f
+                                shift = 0f
+                                dbg = " split=${split.size} ${rect.width().toInt()}x${dH.toInt()} top=${rect.top} bottom=$dBottom naturalLimit=$naturalBottomLimit fits"
+                            } else {
+                                val alignTop = if (clockStyleId in CLOCK_GROUP2) topLimit + dp(8) else maxOf(rect.top, topLimit)
+                                val effTop = alignTop
+                                val splitBottomLimit = if (dockTopPanel.isFinite()) dockTopPanel - dp(2) else cardTop.toFloat() - dp(10)
+                                val availH = (splitBottomLimit - effTop).coerceAtLeast(dp(60).toFloat())
+                                var rawTarget = availH / dH
+                                // v1.7.2-test40 大卡片下样式2/3：HGHT 轴已把字形变成近似默认宽体，按默认组宽体时钟宽度等比适配
+                                if (bigGroup2) {
+                                    val desiredW = (panelW * 0.62f).coerceAtLeast(dp(190).toFloat())
+                                    val fitH = availH / dH
+                                    target = minOf(desiredW / rect.width().coerceAtLeast(1f), fitH).coerceIn(0.15f, 1f)
+                                    targetX = target
+                                } else {
+                                    // 小卡片/普通卡片按可用空间等比自适应：空间足够时保持系统原始比例
+                                    target = rawTarget.coerceIn(if (clockStyleId in CLOCK_GROUP2) 0.15f else 0.22f, 1f)
+                                    if (target > 0.96f) target = 1f
+                                    targetX = target
+                                }
+                                shift = if (target < 1f) (effTop - (fullRect.top + (rect.top - fullRect.top) * target)) else 0f
+                                dbg = " split=${split.size} ${rect.width().toInt()}x${dH.toInt()} top=${rect.top} bottom=$dBottom fullTop=${fullRect.top} effTop=$effTop naturalLimit=$naturalBottomLimit bottomLimit=$splitBottomLimit rawTarget=$rawTarget availH=$availH ink=1 sx=$targetX"
+                            }
+                        }
+                    } else {
+                        val d = findClockDigitsView(box) ?: box
+                        val dWidgetTop = clockLayoutTopInPanel(d, panel).toFloat()
+                        val textRect = if (clockStyleId in CLOCK_GROUP2) clockTextInkRectInPanel(d, panel) else null
+                        val dBaseTop = textRect?.top ?: dWidgetTop
+                        val dH = (textRect?.height() ?: d.height.toFloat()).coerceAtLeast(1f)
+                        val textOffset = (dBaseTop - dWidgetTop).coerceAtLeast(0f)
+                        if (dBaseTop + dH <= naturalBottomLimit + 0.5f) {
+                            target = 1f
+                            shift = 0f
+                            dbg = " box=${box.width}x${box.height} digits=${d.javaClass.simpleName}:${d.width}x${d.height} dTop=$dBaseTop dH=$dH bottom=${dBaseTop + dH} naturalLimit=$naturalBottomLimit ink=${textRect != null} fits"
+                        } else {
+                            val effTop = if (clockStyleId in CLOCK_GROUP2) topLimit + dp(8) else topLimit
+                            val limit = if (clockStyleId in CLOCK_GROUP2) (if (dockTopPanel.isFinite()) dockTopPanel - dp(2) else cardTop.toFloat() - dp(10)) else bottomLimitClock
+                            val availH = (limit - effTop).coerceAtLeast(dp(60).toFloat())
+                            var rawTarget = availH / dH
+                            if (bigGroup2) {
+                                // v1.7.2-test40 大卡片：HGHT 轴变宽体后按默认组时钟宽度等比适配
+                                val dW = (textRect?.width() ?: d.width.toFloat()).coerceAtLeast(1f)
+                                val desiredW = (panelW * 0.62f).coerceAtLeast(dp(190).toFloat())
+                                val fitH = availH / dH
+                                target = minOf(desiredW / dW, fitH).coerceIn(0.15f, 1f)
+                                targetX = target
+                            } else {
+                                target = rawTarget.coerceIn(if (clockStyleId in CLOCK_GROUP2) 0.15f else if (dockTopPanel.isFinite()) 0.28f else 0.48f, 1f)
+                                if (target > 0.96f) target = 1f
+                                targetX = target
+                            }
+                            shift = if (target < 1f) (effTop - dWidgetTop - textOffset * target) else 0f
+                            dbg = " box=${box.width}x${box.height} digits=${d.javaClass.simpleName}:${d.width}x${d.height} inkTop=$dBaseTop inkW=${(textRect?.width() ?: d.width.toFloat()).toInt()} inkH=$dH inkOffset=$textOffset ty=${d.translationY} sy=${d.scaleY} naturalBottom=${dBaseTop + dH} naturalLimit=$naturalBottomLimit rawTarget=$rawTarget availH=$availH ink=${textRect != null} sx=$targetX"
+                        }
+                    }
+                    if (wideReapplied && clockCompactApplied) {
+                        // 系统刷新把字体轴改回时，刚补写 HGHT 的这一帧测量还在过渡中：
+                        // 沿用上一轮已稳定的目标，避免先算出一个临时位移/比例再回弹（表现为时间样式抖一下）
+                        target = clockCompactTarget
+                        targetX = clockCompactScaleXTarget
+                        shift = clockCompactShift
+                        dbg = " wideReapply keep target=$target shift=$shift"
+                    }
+                    dbg = dbg + " style=$clockStyleId"
+                    }
                     if (lastClockDiagSig != dbg) {
                         lastClockDiagSig = dbg
                         LockIslandHook.diag("live: clockdbg$dbg cardTop=$cardTop target=$target shift=$shift")
@@ -8326,6 +10548,7 @@ internal object Island {
                 }
             } catch (_: Throwable) {}
             clockCompactTarget = target
+            clockCompactScaleXTarget = targetX
             clockCompactShift = shift
 
             val dens = ctx.resources.displayMetrics.density
@@ -8339,6 +10562,11 @@ internal object Island {
         /** v1.3.20 普通锁屏紧凑时钟 -> 媒体锁屏原生时钟的单元素连续过渡：等系统真正换上媒体时钟视图后再从旧紧凑态淡入放大到自然态 */
         private fun applyClockHandoffAnimation(retry: Int) {
             if (!clockHandoffPending) return
+            if (clockSplitViews.isNotEmpty()) {
+                restoreSplitClock(animate = false, reason = "handoff")
+                clockHandoffPending = false
+                return
+            }
             val panel = panelRoot()
             val box = panel?.let { findClockBox(it) }
             val c = if (box != null) (findClockDigitsView(box) ?: box) else null
@@ -8358,6 +10586,8 @@ internal object Island {
             val fromScale = clockHandoffScale.coerceIn(0.46f, 1.02f)
             val fromShift = clockHandoffShift
             clockHandoffPending = false
+            clockWideAxisDesired = false
+            restoreClockWideAxis()
             try {
                 // 旧普通锁屏时钟还原为自然态（1.0/0），下次切回普通锁屏不会再停留在紧凑缩放
                 if (old != null && old !== c) {
@@ -8384,6 +10614,7 @@ internal object Island {
                 pageHiddenClock = c
                 clockCompactApplied = false
                 clockCompactScaleApplied = 1f
+                clockCompactScaleXApplied = 1f
                 clockCompactShiftApplied = 0f
                 clockOrigSx = origSx
                 clockOrigSy = origSy
@@ -8414,9 +10645,32 @@ internal object Island {
         private fun restoreClockNaturalHard(animate: Boolean, reason: String) {
             try {
                 val nowMs = android.os.SystemClock.elapsedRealtime()
-                if (animate && nowMs < clockNaturalRestoreUntil) return
+                // v1.7.2-test86 第2组不做缩放+位移恢复动画，统一直接复位
+                val effAnimate = animate && currentClockStyleId !in CLOCK_GROUP2
+                if (effAnimate && nowMs < clockNaturalRestoreUntil) return
+                if (clockCustomApplied || clockCustomManaged.isNotEmpty()) {
+                    restoreCustomClockPlan(animate = effAnimate, reason = "natural-$reason")
+                    if (effAnimate) clockNaturalRestoreUntil = nowMs + 340L
+                }
+                if (clockSplitViews.isNotEmpty()) {
+                    restoreSplitClock(animate = effAnimate, reason = "natural-$reason")
+                    if (effAnimate) clockNaturalRestoreUntil = nowMs + 340L
+                }
                 val panel = panelRoot() ?: return
                 val box = findClockBox(panel) ?: return
+                // 当前仍是拆分式时钟时，单视图避让链不介入，避免又把整个 ClockViewLayout 缩放
+                var splitNow = findSplitClockDigitViews(box)
+                if (splitNow.isEmpty()) splitNow = findSplitClockDigitViews(panel)
+                if (splitNow.isNotEmpty()) {
+                    clockWideAxisDesired = false
+                    restoreClockWideAxis()
+                    // v1.7.2-test77 旧代码这里只清状态表，从不复位拆分控件本身的 scale/translation，
+                    // 一旦恢复动画被系统重排打断，时钟就会永久卡在半程缩小/移位状态。
+                    resetSplitClockViewsHard(splitNow, reason)
+                    return
+                }
+                clockWideAxisDesired = false
+                restoreClockWideAxis()
                 val c = findClockDigitsView(box) ?: box
                 val old = pageHiddenClock
                 if (old != null && old !== c && old.parent != null) {
@@ -8435,7 +10689,7 @@ internal object Island {
                     Math.abs(fromTy) > 0.8f || Math.abs(c.translationX) > 0.8f || fromAl < 0.98f
                 c.animate().cancel()
                 if (bad) {
-                    if (animate) {
+                    if (effAnimate) {
                         clockNaturalRestoreUntil = nowMs + 340L
                         c.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).translationY(0f)
                             .setDuration(280L).setInterpolator(islandSpringSettle)
@@ -8461,6 +10715,7 @@ internal object Island {
                 pageHiddenClock = c
                 clockCompactApplied = false
                 clockCompactScaleApplied = 1f
+                clockCompactScaleXApplied = 1f
                 clockCompactShiftApplied = 0f
                 clockOrigSx = 1f
                 clockOrigSy = 1f
@@ -8475,19 +10730,95 @@ internal object Island {
             } catch (_: Throwable) {}
         }
 
+        /** v1.7.2-test57 当前是否处于 5/6/9 号样式的“小卡片（底部实况胶囊）”态：此时保持 2/3 组小卡片外观（日期一行 + 横排竖窄时间 + 小组件一排） */
+        private fun group2CapsuleModeNow(): Boolean {
+            try {
+                // v1.7.2-test61 所有胶囊未展开时都保持原生默认锁屏样式，不再在小卡片（仅胶囊）状态套用 2/3 组布局
+                return false
+                if (group2CapsuleSuppressed) return false
+                if (liveWindowOpen || expanded || liveCapsuleHidden || !cachedCfg.enabled) return false
+                if (clockHandoffPending || !screenInteractive) return false
+                if (Island.isInMusicKeyguardMode()) return false
+                if (!isNormalKeyguardLocked()) return false
+                if ((root?.visibility ?: View.GONE) != View.VISIBLE && (capsuleHost?.visibility ?: View.GONE) != View.VISIBLE) return false
+                if (refreshClockStyleId() !in GROUP2_SWITCH_STYLES) return false
+                // v1.7.2-test60 仅当前台胶囊本身就是实况卡时才算“小卡片态”；后台残留的 YOYO 动态卡不算，
+                // 否则只有普通通知/USB 调试胶囊（无实况卡）时也会误套 2/3 组小卡样式。
+                val front = cards.getOrNull(activeCardIndex.coerceIn(0, (cards.size - 1).coerceAtLeast(0))) ?: return false
+                return front.tier == CardTier.LIVE || front.feed != null
+            } catch (_: Throwable) { return false }
+        }
+
+        /** v1.7.2-test57 小卡片态：2/3 组小卡片外观（日期一行 + 大号横排竖窄时间 + 小组件在时间下方横排成一行） */
+        private fun applyGroup2CapsuleLayout(animate: Boolean) {
+            try {
+                val panel = panelRoot() ?: return
+                val panelW = panel.width.takeIf { it > 0 } ?: return
+                val panelH = panel.height.takeIf { it > 0 } ?: return
+                val style = refreshClockStyleId()
+                if (style !in GROUP2_SWITCH_STYLES) return
+                val pLoc = IntArray(2)
+                panel.getLocationOnScreen(pLoc)
+                // 合成 cardTop 只用于走 computeGroup2SwitchClock 的小卡片分支；底部预留 dp(200) 放小组件横排，不再用小组件顶边倒逼时钟缩小
+                val compactAnchor = panelH - dp(200)
+                val box = findClockBox(panel)
+                if (box != null && box.width > 0 && box.height > 0) {
+                    computeGroup2SwitchClock(panel, panelW, compactAnchor, Float.NaN, style)
+                    applyCustomClockPlan()
+                    // v1.7.2-test60 小组件固定放在 2/3 组小卡片样式的同一水平带（约 panelH-430dp），不再依赖可能被字体度量放大的 timeBottom
+                    val rowTop = (panelH - dp(430)).toFloat().coerceAtLeast(compactAnchor.toFloat() + dp(20).toFloat())
+                    try {
+                        updateKeyguardWidgetDock(
+                            compactAnchor, pLoc[1], animate,
+                            group2Row = true, group2RowTopPanel = rowTop
+                        )
+                    } catch (_: Throwable) {}
+                }
+                group2CapsuleApplied = true
+            } catch (_: Throwable) {}
+        }
+
+        private fun leaveGroup2CapsuleLayout(reason: String, animate: Boolean) {
+            if (!group2CapsuleApplied) return
+            group2CapsuleApplied = false
+            try { restoreCustomClockPlan(animate, "group2-$reason") } catch (_: Throwable) {}
+            try { restoreKeyguardWidgetsForLive(animate) } catch (_: Throwable) {}
+        }
+
         /** v1.3.20 仅在空闲锁屏态发现时钟仍停留在紧凑缩放/位移时兜底恢复，正常系统动画期间不干预 */
         private fun maybeRestoreClockIdle(reason: String, animate: Boolean = true) {
             try {
                 if (liveWindowOpen || animatingLive || liveMorphActive || expanded || clockHandoffPending) return
                 if (android.os.SystemClock.elapsedRealtime() < clockNaturalRestoreUntil) return
                 if (Island.isInMusicKeyguardMode() || LockIslandHook.statusBarState != 1) return
+                if (group2CapsuleModeNow()) {
+                    applyGroup2CapsuleLayout(animate = false)
+                    return
+                }
+                if (group2CapsuleApplied) {
+                    leaveGroup2CapsuleLayout("idle-$reason", animate)
+                }
+                if (clockCustomApplied || clockCustomManaged.isNotEmpty()) {
+                    restoreCustomClockPlan(animate, "idle-$reason")
+                    return
+                }
                 val panel = panelRoot() ?: return
                 val box = findClockBox(panel) ?: return
+                // v1.7.2-test77 即使状态表已清空，也要检查当前可见拆分时钟是否仍停在缩放/移位态，避免收起后卡住
+                var splitNow = findSplitClockDigitViews(box)
+                if (splitNow.isEmpty()) splitNow = findSplitClockDigitViews(panel)
+                val splitBadNow = splitNow.any { splitClockViewBad(it) }
+                if (clockSplitApplied || clockSplitViews.isNotEmpty() || splitBadNow) {
+                    restoreClockNaturalHard(animate, reason)
+                    return
+                }
                 val c = findClockDigitsView(box) ?: box
-                val curBad = Math.abs(c.scaleX - 1f) > 0.01f || Math.abs(c.translationY) > 1.5f || c.alpha < 0.96f
+                val curBad = Math.abs(c.scaleX - 1f) > 0.01f || Math.abs(c.scaleY - 1f) > 0.01f ||
+                    Math.abs(c.translationX) > 1.5f || Math.abs(c.translationY) > 1.5f || c.alpha < 0.96f
                 val trackedBad = clockCompactApplied || Math.abs(clockCompactScaleApplied - 1f) > 0.01f ||
                     Math.abs(clockCompactShiftApplied) > 1.5f
-                if (trackedBad || (c === pageHiddenClock && curBad)) {
+                // v1.7.2-test77 不再要求 c === pageHiddenClock：收起后若时钟控件被系统替换过，旧引用不相等时也要把仍停在缩放态的时钟复位
+                if (trackedBad || curBad) {
                     restoreClockNaturalHard(animate, reason)
                 }
             } catch (_: Throwable) {}
@@ -8495,8 +10826,53 @@ internal object Island {
 
         /** v1.3.0 内联大卡展开时抬高/缩小原生锁屏时钟让位；关闭时还原（不再隐藏原生时钟/日期/快捷键） */
         private fun setPageSystemClockHidden(hide: Boolean) {
+            if (!hide) stopGroup2ExitClockHideWatcher(restoreAlpha = true)
+            val styleNow = refreshClockStyleId()
+            if (group2CapsuleApplied && styleNow !in GROUP2_SWITCH_STYLES) {
+                leaveGroup2CapsuleLayout("style-change", animate = false)
+            }
+            if (hide && styleNow in CLOCK_GROUP2) {
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (nowMs < group2ClockAdaptSuppressUntil) {
+                    if (nowMs - lastGroup2SuppressLogAt > 600L) {
+                        lastGroup2SuppressLogAt = nowMs
+                        LockIslandHook.diag("live: group2 media-transition clock apply deferred remain=${group2ClockAdaptSuppressUntil - nowMs}ms style=$styleNow")
+                    }
+                    return
+                }
+            }
+            if (isCustomClockStyle(styleNow)) {
+                if (hide) {
+                    if (panelRoot() != null) applyCustomClockPlan()
+                } else if (group2CapsuleModeNow()) {
+                    applyGroup2CapsuleLayout(animate = true)
+                } else if (group2CapsuleApplied) {
+                    leaveGroup2CapsuleLayout("hide-false", animate = true)
+                } else {
+                    restoreCustomClockPlan(animate = true, reason = "custom-hide-false")
+                }
+                return
+            }
+            if (clockCustomApplied || clockCustomManaged.isNotEmpty()) {
+                restoreCustomClockPlan(animate = false, reason = "leave-custom-style")
+            }
             val panel = panelRoot() ?: return
-            val box = findClockBox(panel) ?: return
+            val box = findClockBox(panel)
+            if (box == null) {
+                if (!hide && clockSplitViews.isNotEmpty()) restoreSplitClock(animate = true, reason = "box-missing")
+                return
+            }
+            var splitViews = findSplitClockDigitViews(box)
+            if (splitViews.size < 2) {
+                val panelSplit = findSplitClockDigitViews(panel)
+                if (panelSplit.size >= 2) splitViews = panelSplit
+            }
+            if (splitViews.isNotEmpty()) {
+                // v1.7.2-test30 拆分式时钟走多控件联合避让，只缩小时钟数字，不缩放整个 ClockViewLayout
+                applySplitClockAvoidance(splitViews, hide, panel)
+                return
+            }
+            if (clockSplitViews.isNotEmpty()) restoreSplitClock(animate = false, reason = "not-split")
             val targetView = findClockDigitsView(box) ?: box
             val c = pageHiddenClock?.takeIf { it.parent != null && it.isAttachedToWindow && it === targetView }
                 ?: targetView
@@ -8530,68 +10906,119 @@ internal object Island {
                 pageHiddenClock = c
                 clockCompactApplied = false
                 clockCompactScaleApplied = 1f
+                clockCompactScaleXApplied = 1f
                 clockCompactShiftApplied = 0f
-                clockOrigSx = c.scaleX
-                clockOrigSy = c.scaleY
-                clockOrigTx = c.translationX
-                clockOrigTy = c.translationY
-                clockOrigAlpha = c.alpha
-                clockOrigPivotX = c.pivotX
-                clockOrigPivotY = c.pivotY
+                // v1.7.2-test77 换成新的原生时钟控件时，自然基线固定为 1/1/0/0/alpha1：
+                // 从原生媒体页退出或系统换页过渡期间 c 可能正被系统做进入动画，捕获它的半程 scale/translation
+                // 会让收起卡片时“恢复”到那个半程状态，看起来就是时钟卡住不回原样。
+                clockOrigSx = 1f
+                clockOrigSy = 1f
+                clockOrigTx = 0f
+                clockOrigTy = 0f
+                clockOrigAlpha = 1f
+                clockOrigPivotX = if (c.width > 0) c.width / 2f else c.pivotX
+                clockOrigPivotY = if (c.height > 0) c.height / 2f else c.pivotY
             }
             try {
                 if (hide) {
-                    val target = clockCompactTarget.coerceIn(0.28f, 1f)
+                    if (clockWideAxisDesired) applyClockWideAxis(listOf(c))
+                    val target = clockCompactTarget.coerceIn(if (currentClockStyleId in CLOCK_GROUP2) 0.15f else 0.28f, 1f)
+                    val targetX = target
                     val shift = clockCompactShift
                     if (!clockCompactApplied || Math.abs(clockCompactScaleApplied - target) > 0.002f ||
+                        Math.abs(clockCompactScaleXApplied - targetX) > 0.002f ||
                         Math.abs(clockCompactShiftApplied - shift) > 0.8f) {
                         clockNaturalRestoreUntil = 0L
                         c.animate().cancel()
                         // 直接缩放/移动大号数字控件本身（TimeMinuteWidget），避免被系统 clock_view_container 动画重置
                         c.pivotX = c.width / 2f
                         c.pivotY = 0f
-                        if (switchedClock) {
+                        // v1.7.2-test84 第2组在媒体页展开、大卡↔小卡切换等所有适配中直接落位，不播缩放/位移动画
+                        val snapNow = currentClockStyleId in CLOCK_GROUP2
+                        if (snapNow) {
+                            // v1.7.2-test78 媒体页展开卡片后的首次适配直接落位，不播缩放过渡动画
+                            c.alpha = 1f
+                            c.scaleX = targetX
+                            c.scaleY = target
+                            c.translationX = 0f
+                            c.translationY = shift
+                            LockIslandHook.diag("live: clock compact snap sx=$targetX sy=$target shift=$shift")
+                        } else if (switchedClock) {
                             // 从上一个时钟样式的避让状态出发（保留位置/尺寸连续性），再平滑到新目标
                             c.scaleX = switchFromScale
                             c.scaleY = switchFromScale
                             c.translationY = switchFromShift
                             c.alpha = 0.55f
-                            c.animate().alpha(1f).scaleX(target).scaleY(target).translationY(shift)
+                            c.animate().alpha(1f).scaleX(targetX).scaleY(target).translationY(shift)
                                 .setDuration(320L).setInterpolator(islandSpringSettle).start()
-                            LockIslandHook.diag("live: clock cross-style from=${switchFromScale}/${switchFromShift} -> $target/$shift")
+                            LockIslandHook.diag("live: clock cross-style from=${switchFromScale}/${switchFromShift} -> sx=$targetX/sy=$target/$shift")
                         } else {
                             c.alpha = 1f
-                            c.animate().scaleX(target).scaleY(target).translationY(shift)
+                            c.animate().scaleX(targetX).scaleY(target).translationY(shift)
                                 .setDuration(280L).setInterpolator(islandSpringSettle).start()
                         }
                         clockCompactApplied = true
                         clockCompactScaleApplied = target
+                        clockCompactScaleXApplied = targetX
                         clockCompactShiftApplied = shift
                         lastClockAppliedScale = target
                         lastClockAppliedShift = shift
-                        val msg = "live: clock compact scale=$target shift=$shift"
+                        val msg = "live: clock compact sx=$targetX sy=$target shift=$shift"
                         if (msg != lastClockScaleLog) { lastClockScaleLog = msg; LockIslandHook.diag(msg) }
                     }
                 } else {
+                    clockWideAxisDesired = false
+                    restoreClockWideAxis()
                     if (clockCompactApplied) {
                         // v1.3.20 基线自检：若历史基线误存成紧凑态(0.64/-33)，还原目标强制回系统自然态，避免时间永久缩水
-                        val naturalOrigSx = if (clockOrigSx < 0.9f) 1f else clockOrigSx
-                        val naturalOrigSy = if (clockOrigSy < 0.9f) 1f else clockOrigSy
-                        val naturalOrigTy = if (Math.abs(clockOrigTy) > dp(20)) 0f else clockOrigTy
-                        clockNaturalRestoreUntil = android.os.SystemClock.elapsedRealtime() + 320L
+                        val naturalOrigSx = 1f
+                        val naturalOrigSy = 1f
+                        val naturalOrigTy = 0f
+                        val directRestore = styleNow in CLOCK_GROUP2
+                        clockNaturalRestoreUntil = if (directRestore) 0L else android.os.SystemClock.elapsedRealtime() + 320L
                         c.animate().cancel()
+                        if (directRestore) {
+                            // v1.7.2-test86 第2组收起直接复位，不播缩放+位移恢复动画
+                            c.alpha = 1f
+                            c.scaleX = naturalOrigSx
+                            c.scaleY = naturalOrigSy
+                            c.translationX = 0f
+                            c.translationY = naturalOrigTy
+                            try {
+                                val pvx = if (clockOrigPivotX > 0f && clockOrigPivotX <= c.width + 1) clockOrigPivotX else c.width / 2f
+                                val pvy = if (clockOrigPivotY > 0f && clockOrigPivotY <= c.height + 1) clockOrigPivotY else c.height / 2f
+                                c.pivotX = pvx
+                                c.pivotY = pvy
+                            } catch (_: Throwable) {}
+                            LockIslandHook.diag("live: clock natural snap reason=group2-hide-false")
+                        } else {
                         c.animate().scaleX(naturalOrigSx).scaleY(naturalOrigSy)
-                            .translationX(clockOrigTx).translationY(naturalOrigTy).alpha(clockOrigAlpha)
+                            .translationX(0f).translationY(naturalOrigTy).alpha(1f)
                             .setDuration(280L).setInterpolator(islandSpringSettle)
                             .withEndAction {
                                 clockNaturalRestoreUntil = 0L
                                 if (!clockCompactApplied) {
-                                    try { c.pivotX = clockOrigPivotX; c.pivotY = clockOrigPivotY } catch (_: Throwable) {}
+                                    try {
+                                        // v1.7.2-test77 落点自检：动画被系统重排/时钟刷新打断时强制回自然态，避免停在半程缩放
+                                        if (Math.abs(c.scaleX - 1f) > 0.002f || Math.abs(c.scaleY - 1f) > 0.002f ||
+                                            Math.abs(c.translationX) > 0.5f || Math.abs(c.translationY) > 0.5f || c.alpha < 0.99f) {
+                                            LockIslandHook.diag("live: clock restore-end fixup bad=${c.scaleX}/${c.scaleY}/${c.translationY}/${c.alpha}")
+                                            c.scaleX = 1f
+                                            c.scaleY = 1f
+                                            c.translationX = 0f
+                                            c.translationY = 0f
+                                            c.alpha = 1f
+                                        }
+                                        c.pivotX = clockOrigPivotX
+                                        c.pivotY = clockOrigPivotY
+                                    } catch (_: Throwable) {}
                                 }
                             }.start()
                         LockIslandHook.diag("live: clock restore scale=$clockOrigSx")
+                        }
                         clockCompactApplied = false
                         clockCompactScaleApplied = 1f
+                        clockCompactScaleXApplied = 1f
                         clockCompactShiftApplied = 0f
                         lastClockAppliedScale = clockOrigSx
                         lastClockAppliedShift = clockOrigTy
@@ -8774,8 +11201,19 @@ internal object Island {
             r.animate().cancel()
             r.alpha = 1f
             r.translationY = 0f
+            r.scaleX = 1f
+            r.scaleY = 1f
             r.visibility = View.VISIBLE
-            capsuleHost?.visibility = View.VISIBLE
+            capsuleHost?.let { ch ->
+                ch.animate().cancel()
+                ch.alpha = 1f
+                ch.translationY = 0f
+                ch.scaleX = 1f
+                ch.scaleY = 1f
+                ch.visibility = View.VISIBLE
+            }
+            try { resetDeckRestState() } catch (_: Throwable) {}
+            if (cards.isNotEmpty()) { try { renderCurrentCard() } catch (_: Throwable) {} }
         }
 
         private fun refreshLiveGlass() {
@@ -8887,6 +11325,9 @@ internal object Island {
                 if (dockedKeyguardWidgets.none { it === v }) {
                     dockedKeyguardWidgets.add(v)
                     if (!widgetBaseTrans.containsKey(v)) widgetBaseTrans[v] = v.translationY
+                    if (!widgetBaseTransX.containsKey(v)) widgetBaseTransX[v] = v.translationX
+                    if (!widgetBaseScaleX.containsKey(v)) widgetBaseScaleX[v] = v.scaleX
+                    if (!widgetBaseScaleY.containsKey(v)) widgetBaseScaleY[v] = v.scaleY
                     added++
                 }
             }
@@ -8945,14 +11386,14 @@ internal object Island {
          * v1.3.30 根据当前卡片顶边把原生锁屏小部件整体上移到卡片上方；返回移动后小部件在 panel 坐标系中的顶边（无小部件返回 NaN）。
          * 与时钟避让共用同一套高度分配：卡片越高 → 小部件越靠上 → 时钟再向上缩放让位，三者联动不重叠。
          */
-        private fun updateKeyguardWidgetDock(cardTopPx: Int, panelLocY: Int, animate: Boolean): Float {
+        private fun updateKeyguardWidgetDock(cardTopPx: Int, panelLocY: Int, animate: Boolean, group2Row: Boolean = false, group2RowTopPanel: Float = Float.NaN): Float {
             val has = scanKeyguardWidgets(force = animate)
             if (!has || widgetDockBaseBottom <= 0f) return Float.NaN
             val gap = dp(9)
             val cardTopScreen = panelLocY + cardTopPx
             val rawDy = ((cardTopScreen - gap) - widgetDockBaseBottom).coerceAtMost(0f)
-            // v1.3.32 超大卡片（如地图导航）：小部件上移幅度过大时改为淡出隐藏，避免挤占时钟把时间压到极小
-            val hideForTallCard = rawDy < -dp(150)
+            // v1.7.2-test44 所有时钟样式都不隐藏日期/农历/小部件：全部保留并上移，由时钟避让逻辑腾出空间
+            val hideForTallCard = false
             if (hideForTallCard) {
                 var changed = false
                 if (!widgetsHiddenForLive) {
@@ -8996,21 +11437,114 @@ internal object Island {
             if (targetTopScreen + (widgetDockBaseBottom - widgetDockBaseTop) > cardTopScreen - gap + 1f) {
                 dy = (cardTopScreen - gap) - widgetDockBaseBottom
             }
-            var changed = false
+            val dockTopScreen = widgetDockBaseTop + dy
+            val dockBottomScreen = widgetDockBaseBottom + dy
+            class DockItem(val v: View, val baseLeft: Float, val baseTop: Float, val w: Float, val h: Float)
+            val items = ArrayList<DockItem>()
             for (v in dockedKeyguardWidgets) {
-                if (v.parent == null) continue
-                val base = widgetBaseTrans[v] ?: 0f
-                val target = base + dy
+                if (v.parent == null || v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) continue
+                val loc = IntArray(2)
+                v.getLocationOnScreen(loc)
+                val bx = widgetBaseTransX[v] ?: v.translationX.also { widgetBaseTransX[v] = it }
+                val by = widgetBaseTrans[v] ?: v.translationY.also { widgetBaseTrans[v] = it }
+                val appliedX = v.translationX - bx
+                val appliedY = v.translationY - by
+                val bsx = widgetBaseScaleX[v] ?: 1f
+                val bsy = widgetBaseScaleY[v] ?: 1f
+                items.add(DockItem(v, loc[0] - appliedX, loc[1] - appliedY, v.width * bsx, v.height * bsy))
+            }
+            if (group2Row && items.size >= 2) {
+                // v1.7.2-test55 5/6/9 号样式打开卡片时：小部件由上下两排临时改为 2/3 组样式的一排居中横排
+                items.sortWith(compareBy<DockItem> { if (it.w > it.h * 1.35f) 0 else 1 }.thenBy { it.baseLeft })
+                val panel = panelRoot()
+                val pLoc = IntArray(2)
+                panel?.getLocationOnScreen(pLoc)
+                val panelWpx = (panel?.width ?: 1080).coerceAtLeast(1)
+                // v1.7.2-test57 小组件视图自身布局宽度含透明留白，原 20dp 间距叠加后视觉间隔过大：改为 0 间距紧排，视觉空隙由留白自然形成
+                val rowGap = 0f
+                val maxRowW = (panelWpx - dp(24)).coerceAtLeast(dp(200)).toFloat()
+                var natW = rowGap * (items.size - 1)
+                for (it in items) natW += it.w
+                val rowScale = if (natW > maxRowW) (maxRowW / natW).coerceIn(0.55f, 1f) else 1f
+                val scaledTotalW = natW * rowScale
+                var cx = pLoc[0] + (panelWpx - scaledTotalW) / 2f
+                var rowH = 0f
+                for (it in items) rowH = maxOf(rowH, it.h * rowScale)
+                val rowTopScreen = if (group2RowTopPanel.isFinite()) {
+                    val panelHpx = (panel?.height ?: 2800).coerceAtLeast(1)
+                    minOf(panelLocY + group2RowTopPanel, panelLocY + panelHpx - dp(120) - rowH)
+                } else dockBottomScreen - rowH
+                var changed = false
+                for (it in items) {
+                    val v = it.v
+                    val w = it.w * rowScale
+                    val h = it.h * rowScale
+                    val targetLeftScreen = cx
+                    // v1.7.2-test60 按底边对齐：不同高度的小组件（天气胶囊/圆形闹钟/耳机）底边在同一水平线
+                    // v1.7.2-test64 天气横向胶囊宿主底边有约 dp7 透明留白，视觉底边会比圆形高；单独下移补偿
+                    val visualShift = if (it.w > it.h * 1.35f) dp(7).toFloat() else 0f
+                    val targetTopScreenEach = rowTopScreen + (rowH - h) + visualShift
+                    val bx = widgetBaseTransX[v] ?: 0f
+                    val by = widgetBaseTrans[v] ?: 0f
+                    val tx = bx + (targetLeftScreen - it.baseLeft)
+                    val ty = by + (targetTopScreenEach - it.baseTop)
+                    val baseSx = widgetBaseScaleX[v] ?: 1f
+                    val baseSy = widgetBaseScaleY[v] ?: 1f
+                    val targetSx = baseSx * rowScale
+                    val targetSy = baseSy * rowScale
+                    val moved = Math.abs(v.translationX - tx) > 0.35f || Math.abs(v.translationY - ty) > 0.35f ||
+                        Math.abs(v.scaleX - targetSx) > 0.002f || Math.abs(v.scaleY - targetSy) > 0.002f || v.alpha != 1f
+                    if (moved) {
+                        changed = true
+                        try {
+                            v.animate().cancel()
+                            v.pivotX = 0f
+                            v.pivotY = 0f
+                            if (animate && v.isAttachedToWindow) {
+                                v.animate().translationX(tx).translationY(ty).scaleX(targetSx).scaleY(targetSy).alpha(1f)
+                                    .setDuration(420L).setInterpolator(easeOut).start()
+                            } else {
+                                v.translationX = tx
+                                v.translationY = ty
+                                v.scaleX = targetSx
+                                v.scaleY = targetSy
+                                v.alpha = 1f
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    cx += w + rowGap * rowScale
+                }
+                val topPanel = rowTopScreen - panelLocY
+                widgetDockTopPanel = topPanel
+                if (animate && !widgetDockLogged) {
+                    widgetDockLogged = true
+                    LockIslandHook.diag("live: widget dock group2 row n=${items.size} scale=$rowScale top=$topPanel bottom=${dockBottomScreen - panelLocY}")
+                }
+                if (changed) { try { refreshLiveGlass() } catch (_: Throwable) {} }
+                return topPanel
+            }
+            var changed = false
+            for (it in items) {
+                val v = it.v
+                val bx = widgetBaseTransX[v] ?: 0f
+                val by = widgetBaseTrans[v] ?: 0f
+                val targetY = by + dy
+                val baseSx = widgetBaseScaleX[v] ?: 1f
+                val baseSy = widgetBaseScaleY[v] ?: 1f
                 val needAlpha = v.alpha != 1f
-                if (Math.abs(v.translationY - target) < 0.35f && !needAlpha) continue
+                if (Math.abs(v.translationY - targetY) < 0.35f && Math.abs(v.translationX - bx) < 0.35f &&
+                    Math.abs(v.scaleX - baseSx) < 0.002f && Math.abs(v.scaleY - baseSy) < 0.002f && !needAlpha) continue
                 changed = true
                 try {
                     v.animate().cancel()
                     if (animate && v.isAttachedToWindow) {
-                        val a = v.animate().translationY(target).alpha(1f).setDuration(420L).setInterpolator(easeOut)
-                        a.start()
+                        v.animate().translationX(bx).translationY(targetY).scaleX(baseSx).scaleY(baseSy).alpha(1f)
+                            .setDuration(420L).setInterpolator(easeOut).start()
                     } else {
-                        v.translationY = target
+                        v.translationX = bx
+                        v.translationY = targetY
+                        v.scaleX = baseSx
+                        v.scaleY = baseSy
                         v.alpha = 1f
                     }
                 } catch (_: Throwable) {}
@@ -9019,7 +11553,7 @@ internal object Island {
                 widgetDockLogged = true
                 LockIslandHook.diag("live: widget dock up dy=$dy base=${widgetDockBaseTop}..${widgetDockBaseBottom} cardTopScreen=$cardTopScreen")
             }
-            val topPanel = targetTopScreen - panelLocY
+            val topPanel = dockTopScreen - panelLocY
             widgetDockTopPanel = topPanel
             if (changed) {
                 try { refreshLiveGlass() } catch (_: Throwable) {}
@@ -9034,13 +11568,20 @@ internal object Island {
             var changed = false
             for (v in views) {
                 val base = widgetBaseTrans[v] ?: 0f
-                if (Math.abs(v.translationY - base) > 0.35f || v.alpha != 1f) changed = true
+                val baseX = widgetBaseTransX[v] ?: 0f
+                val baseSx = widgetBaseScaleX[v] ?: 1f
+                val baseSy = widgetBaseScaleY[v] ?: 1f
+                if (Math.abs(v.translationY - base) > 0.35f || Math.abs(v.translationX - baseX) > 0.35f ||
+                    Math.abs(v.scaleX - baseSx) > 0.002f || Math.abs(v.scaleY - baseSy) > 0.002f || v.alpha != 1f) changed = true
                 try { v.animate().cancel() } catch (_: Throwable) {}
                 v.animate().cancel()
                 if (animate && v.isAttachedToWindow) {
-                    v.animate().translationY(base).alpha(1f).setDuration(300L).setInterpolator(easeOut).start()
+                    v.animate().translationX(baseX).translationY(base).scaleX(baseSx).scaleY(baseSy).alpha(1f).setDuration(300L).setInterpolator(easeOut).start()
                 } else {
+                    v.translationX = baseX
                     v.translationY = base
+                    v.scaleX = baseSx
+                    v.scaleY = baseSy
                     v.alpha = 1f
                 }
             }
@@ -9051,6 +11592,7 @@ internal object Island {
             widgetDockBaseBottom = Float.NaN
             widgetDockLogged = false
             lastWidgetScanAt = 0L
+            group2CapsuleApplied = false
             if (views.isNotEmpty() && changed) {
                 LockIslandHook.diag("live: restore widget dock n=${views.size} animate=$animate")
                 try { refreshLiveGlass() } catch (_: Throwable) {}
@@ -9528,6 +12070,127 @@ internal object Island {
             }
         }
 
+        // v1.7.2-test88 第2组媒体页退场过渡：提前隐藏未缩放的巨大时钟，普通锁屏布局稳定后直接 snap 到紧凑态
+        private fun collectGroup2ExitClockViews(panel: ViewGroup): Pair<List<View>, Boolean> {
+            val box = findClockBox(panel) ?: return Pair(emptyList(), false)
+            var split = findSplitClockDigitViews(box)
+            if (split.size < 2) {
+                val ps = findSplitClockDigitViews(panel)
+                if (ps.size >= 2) split = ps
+            }
+            if (split.isNotEmpty()) return Pair(split, true)
+            val d = findClockDigitsView(box)
+            return Pair(if (d != null) listOf<View>(d) else emptyList(), false)
+        }
+
+        private fun group2ExitClockContentRect(panel: ViewGroup, views: List<View>, split: Boolean): android.graphics.RectF? {
+            return try {
+                if (split) clockViewsInkRectInPanel(views, panel)
+                else clockTextInkRectInPanel(views.first(), panel)
+            } catch (_: Throwable) { null }
+        }
+
+        private fun hideGroup2ExitClockViews(views: List<View>) {
+            for (v in views) {
+                try {
+                    v.animate().cancel()
+                    v.alpha = 0f
+                    if (group2ExitHiddenViews.none { it === v }) group2ExitHiddenViews.add(v)
+                } catch (_: Throwable) {}
+            }
+        }
+
+        private fun restoreGroup2ExitHiddenAlpha() {
+            if (group2ExitHiddenViews.isEmpty()) return
+            for (v in group2ExitHiddenViews) {
+                try { v.animate().cancel(); v.alpha = 1f } catch (_: Throwable) {}
+            }
+            group2ExitHiddenViews.clear()
+        }
+
+        private fun stopGroup2ExitClockHideWatcher(restoreAlpha: Boolean = true) {
+            group2ExitHideSession++
+            val l = group2ExitHideListener
+            group2ExitHideListener = null
+            if (l != null) {
+                try { group2ExitHidePanel?.viewTreeObserver?.removeOnPreDrawListener(l) } catch (_: Throwable) {}
+            }
+            group2ExitHidePanel = null
+            group2ExitHideLastSig = ""
+            group2ExitHideFinalHits = 0
+            if (restoreAlpha) restoreGroup2ExitHiddenAlpha() else group2ExitHiddenViews.clear()
+        }
+
+        private fun startGroup2ExitClockHideWatcher() {
+            stopGroup2ExitClockHideWatcher(restoreAlpha = true)
+            val panel = panelRoot() ?: return
+            val session = ++group2ExitHideSession
+            val l = object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (session != group2ExitHideSession) return true
+                    try { tickGroup2ExitClockHide(panel, session) } catch (_: Throwable) {}
+                    return true
+                }
+            }
+            group2ExitHideListener = l
+            group2ExitHidePanel = panel
+            try { panel.viewTreeObserver.addOnPreDrawListener(l) } catch (_: Throwable) {
+                group2ExitHideListener = null; group2ExitHidePanel = null
+            }
+            handler.postDelayed({
+                if (session == group2ExitHideSession && group2ExitHideListener != null) {
+                    LockIslandHook.diag("live: group2 exit clock hide timeout -> restore")
+                    stopGroup2ExitClockHideWatcher(restoreAlpha = true)
+                }
+            }, 1400L)
+        }
+
+        private fun tickGroup2ExitClockHide(panel: ViewGroup, session: Int) {
+            if (session != group2ExitHideSession) return
+            if (!liveWindowOpen) { stopGroup2ExitClockHideWatcher(restoreAlpha = true); return }
+            val style = refreshClockStyleId()
+            if (style !in CLOCK_GROUP2) { stopGroup2ExitClockHideWatcher(restoreAlpha = true); return }
+            val (views, split) = collectGroup2ExitClockViews(panel)
+            if (views.isEmpty()) return
+            val rect = group2ExitClockContentRect(panel, views, split)
+            val pw = panel.width.coerceAtLeast(1)
+            val ph = panel.height.coerceAtLeast(1)
+            // 普通锁屏时钟内容区：宽约 968~1024px、顶部约 461~470px；原生媒体页布局约 901 宽、顶部 622px
+            val finalLayout = rect != null && rect.width() >= pw * 0.72f && rect.top <= ph * 0.20f
+            if (!finalLayout) {
+                group2ExitHideLastSig = ""
+                group2ExitHideFinalHits = 0
+                hideGroup2ExitClockViews(views)
+                return
+            }
+            val sig = "${views.size}:${split}:${views.first().javaClass.name}:" +
+                "${rect!!.width().toInt()}x${rect.height().toInt()}@${rect.left.toInt()},${rect.top.toInt()}"
+            if (sig == group2ExitHideLastSig) group2ExitHideFinalHits++ else {
+                group2ExitHideLastSig = sig
+                group2ExitHideFinalHits = 0
+            }
+            if (group2ExitHideFinalHits < 1) {
+                hideGroup2ExitClockViews(views)
+                return
+            }
+            // 同一帧内先恢复 alpha 再计算并套用紧凑目标，PreDraw 返回后直接绘制目标态，不会露出巨大时钟
+            restoreGroup2ExitHiddenAlpha()
+            group2ClockAdaptSuppressUntil = 0L
+            group2ClockSnapUntil = android.os.SystemClock.elapsedRealtime() + 2200L
+            try { Island.forceEndNativeMusicExitAnimation() } catch (_: Throwable) {}
+            positionLiveCard()
+            setPageSystemClockHidden(true)
+            val applied = clockSplitApplied || clockCompactApplied
+            if (!applied) {
+                group2ExitHideLastSig = ""
+                group2ExitHideFinalHits = 0
+                hideGroup2ExitClockViews(views)
+                return
+            }
+            LockIslandHook.diag("live: group2 media-exit early snap style=$style sig=$sig hits=2")
+            stopGroup2ExitClockHideWatcher(restoreAlpha = false)
+        }
+
         /** v1.3.15 把收起的系统原生媒体页放回（卡片收起/熄屏/解锁时调用） */
         private fun restoreNativeMusicPage(animate: Boolean) {
             if (nativeMusicHiddenViews.isEmpty()) return
@@ -9570,6 +12233,16 @@ internal object Island {
                 return
             }
             liveWindowOpen = true
+            val openFromMusic = Island.isInMusicKeyguardMode()
+            val openingStyleId = refreshClockStyleId()
+            if (openingStyleId in GROUP2_SWITCH_STYLES) armGroup2InfoFollowWindow()
+            // v1.7.2-test80 第三组(5/6/9/10号)也走同一套媒体页退场保护：否则退场过渡帧会被当作自定义时钟原生基线，收起后日期/时钟还原不全
+            val group2FromMusic = openFromMusic && (openingStyleId in CLOCK_GROUP2 || openingStyleId in GROUP2_SWITCH_STYLES)
+            // v1.7.2-test77 第2组样式从原生媒体页点其它胶囊展开时，系统还要把时钟从媒体布局换回普通锁屏；
+            // 这期间不要改写时钟字体轴/缩放，也不要在媒体页时钟上先做一次避让（此前会和系统过渡抢同一个 View 导致动画卡顿、基线被污染）
+            // v1.7.2-test78 抑制窗口给足到 release handler 自己解除（handler 若遇到展开动画未结束会稍后重试），
+            // 避免 520→560 的间隙里有 tick 抢跑出一帧带动画的避让
+            group2ClockAdaptSuppressUntil = if (group2FromMusic) android.os.SystemClock.elapsedRealtime() + 1500L else 0L
             liveStickyOpen = true
             liveStickyCard = card
             liveCapsuleFiltered = false
@@ -9629,16 +12302,26 @@ internal object Island {
             val anchorRest = findShortcutAnchorTop(panel)
             if (anchorRest > 0) liveSysAnchorRest = anchorRest.toFloat()
             // v1.6.8 先设为 GONE，等 applyLiveMorph(0f) 把卡片缩到胶囊矩形后再显示，避免首帧全尺寸闪一下
-            if (Island.isInMusicKeyguardMode()) {
+            if (openFromMusic) {
                 // v1.3.16 媒体锁屏上展开大卡：直接退出原生音乐锁屏回普通锁屏，由系统收回媒体页并把时间区域切回普通锁屏样式；
                 // 收起时若点媒体胶囊则并行重新进入媒体锁屏（恢复媒体页与媒体样式时钟），避免只藏媒体页而时间仍是媒体样式。
                 clockHandoffPending = false
                 val exited = try { Island.exitNativeMusicKeyguard() } catch (_: Throwable) { false }
-                LockIslandHook.diag("live: open on media keyguard -> exit to normal keyguard ok=$exited")
+                LockIslandHook.diag("live: open on media keyguard -> exit to normal keyguard ok=$exited group2Suppress=$group2FromMusic")
                 if (!exited) hideNativeMusicPageForLive(animate = true)
+                if (exited && group2FromMusic) {
+                    val forced = try { Island.forceEndNativeMusicExitAnimation() } catch (_: Throwable) { false }
+                    LockIslandHook.diag("live: group2 media exit animator forceEnd=$forced")
+                    if (forced) {
+                        // v1.7.2-test85 强制结束系统退场动画后，普通锁屏时钟布局仍未切换完成（媒体页时钟与普通锁屏时钟布局不同），
+                        // 这里不再立刻解除抑制，统一交给 releaseRunnable 在布局稳定后按最终几何 snap 一次，避免先算错再纠正的跳动
+                        group2ClockSnapUntil = android.os.SystemClock.elapsedRealtime() + 2500L
+                    }
+                }
                 // 退出音乐锁屏后时钟视图/布局已切换为普通锁屏，重新计算避让几何再应用缩放
                 positionLiveCard()
             }
+            if (group2FromMusic) startGroup2ExitClockHideWatcher()
             setPageSystemClockHidden(true)
             handler.postDelayed({
                 if (liveWindowOpen && screenInteractive && !animatingLive && !liveMorphActive) {
@@ -9646,6 +12329,32 @@ internal object Island {
                     setPageSystemClockHidden(true)
                 }
             }, 340L)
+            if (group2FromMusic) {
+                lastGroup2SuppressLogAt = 0L
+                var releaseRetries = 0
+                val releaseRunnable = object : Runnable {
+                    override fun run() {
+                        if (!liveWindowOpen) return
+                        if (animatingLive || liveMorphActive) {
+                            if (releaseRetries++ < 10) handler.postDelayed(this, 80L)
+                            else group2ClockAdaptSuppressUntil = 0L
+                            return
+                        }
+                        group2ClockAdaptSuppressUntil = 0L
+                        stopGroup2ExitClockHideWatcher(restoreAlpha = true)
+                        if (!screenInteractive) return
+                        val relStyle = refreshClockStyleId()
+                        if (relStyle !in CLOCK_GROUP2 && relStyle !in GROUP2_SWITCH_STYLES) return
+                        try { Island.forceEndNativeMusicExitAnimation() } catch (_: Throwable) {}
+                        // v1.7.2-test78 首次适配直接 snap 落位并维持 2.2s：系统刷新 HGHT 后的微调也不播 280ms 过渡动画
+                        group2ClockSnapUntil = android.os.SystemClock.elapsedRealtime() + 2200L
+                        positionLiveCard()
+                        setPageSystemClockHidden(true)
+                        LockIslandHook.diag("live: group2 media-transition clock adapt released")
+                    }
+                }
+                handler.postDelayed(releaseRunnable, 560L)
+            }
             // v1.3.11 一体化弹出：卡片本体从胶囊矩形/胶囊圆角/无内容开始弹成大卡
             liveClosingMorph = false
             liveCloseCapsuleRevealed = false
@@ -9733,6 +12442,8 @@ internal object Island {
 
         /** 收起大卡回到胶囊；auto=true 表示当前实况已结束（tick 自动收起）；onClosed 在形变与真胶囊交接完成后回调 */
         private fun closeLiveWindow(auto: Boolean = false, onClosed: (() -> Unit)? = null) {
+            stopGroup2ExitClockHideWatcher(restoreAlpha = true)
+            stopGroup2InfoFollow()
             if (!liveWindowOpen && !animatingLive) { onClosed?.invoke(); return }
             // v1.7.2-test27 下滑跟手已提前显形真胶囊时，continue 沿用该状态：
             // 注意 ACTION_UP 分支在调用 closeLiveWindow 前已把 livePullingDown 置 false，
@@ -9747,7 +12458,8 @@ internal object Island {
             try { livePanel?.stopFlashlightSos(restoreTorch = true) } catch (_: Throwable) {}
             val wasOpen = liveWindowOpen
             val startM = if (liveMorphActive && liveMorphM > 0.02f) liveMorphM.coerceIn(0.02f, 1f) else 1f
-            restoreKeyguardWidgetsForLive(animate = true)
+            // v1.7.2-test63 收起卡片后无论当前样式/是否还有胶囊，都必须把小组件复位回原生位置与大小
+            try { restoreKeyguardWidgetsForLive(animate = true) } catch (_: Throwable) {}
             liveWindowOpen = false
             liveStickyOpen = false
             liveStickyCard = null
@@ -10077,6 +12789,7 @@ internal object Island {
 
         /** 立即清理实况大卡状态（解锁/进入音乐锁屏时调用，不走动画） */
         private fun dismissLiveWindowState() {
+            group2CapsuleSuppressed = true
             try { livePanel?.stopFlashlightSos(restoreTorch = true) } catch (_: Throwable) {}
             restoreKeyguardWidgetsForLive(animate = false)
             clockHandoffPending = false
@@ -10138,6 +12851,7 @@ internal object Island {
             disposeNaviPreload("dismiss")
             livePreloadParked = false
             liveRoot?.visibility = View.GONE
+            group2CapsuleSuppressed = false
         }
 
         private fun dispatchCancelToLiveCard(ev: MotionEvent) {
@@ -10159,6 +12873,7 @@ internal object Island {
             val holder = liveHolder ?: return
             val n = liveCards.size
             if (n <= 1) { springLiveCardBack(); return }
+            if (liveWindowOpen && currentClockStyleId in GROUP2_SWITCH_STYLES) armGroup2InfoFollowWindow()
             liveIndex = ((liveIndex + delta) % n + n) % n
             val card = liveCards[liveIndex]
             liveStickyCard = card
@@ -10167,6 +12882,7 @@ internal object Island {
             if (ci >= 0) activeCardIndex = ci
             val w = holder.width.coerceAtLeast(dp(300))
             val dir = if (delta > 0) 1f else -1f
+            val targetNav = naviLivePkg(card) != null
             holder.animate().cancel()
             holder.animate()
                 .translationX(-dir * w * 0.42f)
@@ -10181,6 +12897,13 @@ internal object Island {
                     holder.scaleY = 0.96f
                     holder.alpha = 0f
                     livePanel?.bind(card, liveIndex, n)
+                    if (targetNav) {
+                        // 切换进入地图卡时先保持地图隐藏，避免 holder 还在屏幕外/透明时地图独立图层提前露出
+                        try { immersiveNavi?.setMapHidden(true) } catch (_: Throwable) {}
+                        try { livePanel?.showMapCover(false) } catch (_: Throwable) {}
+                    } else {
+                        try { immersiveNavi?.setMapHidden(true) } catch (_: Throwable) {}
+                    }
                     positionLiveCard()
                     setPageSystemClockHidden(true)
                     livePanel?.playPageEnterAnimation()
@@ -10194,6 +12917,15 @@ internal object Island {
                         .withEndAction {
                             lastSignature = ""
                             refreshLiveGlass()
+                            if (targetNav) {
+                                // v1.7.2-test46 switch 路径不会走 openLiveWindow 的形变收尾，必须在这里复位地图子表面隐藏态，
+                                // 否则预载/收起留下的 mapSurfaceHidden=true 会把新贴上的 SurfacePackage 设成 alpha=0，整卡只剩玻璃/遮罩
+                                try { immersiveNavi?.resetMapMorphCorner() } catch (_: Throwable) {}
+                                val shown = try { immersiveNavi?.setMapHidden(false) == true } catch (_: Throwable) { false }
+                                try { livePanel?.showMapCover(false) } catch (_: Throwable) {}
+                                try { refreshLiveGlass() } catch (_: Throwable) {}
+                                LockIslandHook.diag("live: switch map shown card=${card.id} ok=$shown")
+                            }
                         }
                         .start()
                 }
@@ -10434,6 +13166,7 @@ internal object Island {
         private fun ensureCapsuleFixedVisible() {
             try {
                 liveCapsuleHidden = false
+                try { resetDeckRestState() } catch (_: Throwable) {}
                 val r = root ?: return
                 r.animate().cancel()
                 r.alpha = 1f
@@ -14150,8 +16883,14 @@ internal object Island {
 
         private fun tick() {
             syncScreenInteractiveFromPower()
-            // v1.6.17 功耗优化：熄屏/AOD 期间不做通知重建、卡片渲染、导航预加载与文件扫描，只做必要保护；
-            // 亮屏由 ACTION_SCREEN_ON 广播立即触发 tick 恢复全部逻辑（缺广播时由 2s 兜底轮询唤醒）。
+            try {
+                val ov = group2ClockOverlay
+                if (liveWindowOpen && ov != null && group2OverlaySourceRoles.isNotEmpty()) {
+                    val digits = group2DigitsFromRoles(group2OverlaySourceRoles)
+                    if (digits.length >= 3 && ov.text?.toString() != digits) ov.text = digits
+                    for (sv in group2OverlayHidden.keys) if (sv.alpha != 0f) sv.alpha = 0f
+                }
+            } catch (_: Throwable) {}
             if (!screenInteractive) {
                 try { syncNativeFlashlightHidden() } catch (_: Throwable) {}
                 if (pendingNavLaunchPkg != null) {
@@ -14172,6 +16911,8 @@ internal object Island {
             }
             try { ensureStackAnimIfStale() } catch (_: Throwable) {}
             try { ensureSceneIfStale() } catch (_: Throwable) {}
+            try { repairStaleLiveMorphIfNeeded() } catch (_: Throwable) {}
+            try { repairCapsuleVisualIfBroken("tick") } catch (_: Throwable) {}
             val cfg = Config.read()
             cachedCfg = cfg
             Island.globalCfg = cfg
@@ -14720,6 +17461,7 @@ internal object Island {
                         liveIndex = nextIdx
                         liveStickyCard = eligible[nextIdx]
                         pinnedCardId = eligible[nextIdx].id
+                        if (liveWindowOpen && currentClockStyleId in GROUP2_SWITCH_STYLES) armGroup2InfoFollowWindow()
                         if (!animatingLive) {
                             try {
                                 livePanel?.update(eligible[nextIdx], nextIdx, eligible.size)
