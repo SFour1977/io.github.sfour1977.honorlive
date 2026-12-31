@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.sfour1977.honorlive"
         minSdk = 34
         targetSdk = 35
-        versionCode = 244
-        versionName = "1.7.3-rust"
+        versionCode = 246
+        versionName = "1.7.4-rust"
     }
     signingConfigs {
         create("release") {

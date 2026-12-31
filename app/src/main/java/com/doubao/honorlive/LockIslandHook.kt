@@ -1964,10 +1964,6 @@ internal class NotificationStackDrawable(
         try { ctx.packageManager.getApplicationIcon(pkg) } catch (_: Throwable) { null }
     }
     private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 96, 102, 112) }
-    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.rgb(15, 12, 20)
-    }
     private val clipPath = Path()
     private val rect = RectF()
     private var alphaMul = 255
@@ -2010,7 +2006,6 @@ internal class NotificationStackDrawable(
         val startX = b.left + (w - contentW) / 2f
         val top = b.top + (h - iconSize) / 2f
         val cr = iconSize * 0.24f
-        val showRim = n >= 4
         val baseSave = canvas.save()
         for (i in n - 1 downTo 0) {
             val lx = startX + step * i
@@ -2029,12 +2024,6 @@ internal class NotificationStackDrawable(
                 canvas.drawRect(inner, fallbackPaint)
             }
             canvas.restoreToCount(save)
-            if (showRim) {
-                // 极细深色分隔边，避免相邻同色图标叠在一起黏连
-                rimPaint.strokeWidth = Math.max(1f, h * 0.018f)
-                rimPaint.alpha = (74 * alphaMul / 255)
-                canvas.drawRoundRect(inner, cr, cr, rimPaint)
-            }
         }
         canvas.restoreToCount(baseSave)
     }
